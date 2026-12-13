@@ -16,8 +16,22 @@ import { OpenAlexProvider } from './openalex.ts';
 import { GraphFallbackCoordinator } from './graph-fallback.ts';
 import { BenchmarkService } from './benchmarks.ts';
 import { BenchmarkQuerySchema } from '../shared/benchmarks.ts';
+import { ResearchService } from './research/service.ts';
+import { createResearchRouter } from './research/routes.ts';
+import { createSessionRouter, DailyQuotaStore, GoTrueVerifier, ResearchSessionStore } from './auth-sessions.ts';
+import type { LlmClient } from './research/llm.ts';
+import type { GraphifyBridge } from './research/graphify-bridge.ts';
 
-export function createApp(options: { service?: PaperService; semanticService?: SemanticService; defaultProvider?: ProviderId; offline?: boolean; rateLimit?: number; distPath?: string; requestTimeoutMs?: number; cacheDirectory?: string; snapshotPath?: string; maxResponseBytes?: number; jobStore?: GraphJobStore; jobRunner?: GraphJobRunner; background?: (task: Promise<unknown>) => void } = {}) {
+function resolveTrustProxy(raw: string | undefined): boolean | number | string {
+  const value = (raw ?? '').trim().toLowerCase();
+  if (!value || value === 'false' || value === '0') return false;
+  if (value === 'true') return 1;
+  if (/^[1-5]$/.test(value)) return Number(value);
+  if (value === 'loopback' || value === 'uniquelocal') return value;
+  return false;
+}
+
+export function createApp(options: { service?: PaperService; semanticService?: SemanticService; defaultProvider?: ProviderId; offline?: boolean; rateLimit?: number; distPath?: string; requestTimeoutMs?: number; cacheDirectory?: string; snapshotPath?: string; maxResponseBytes?: number; jobStore?: GraphJobStore; jobRunner?: GraphJobRunner; background?: (task: Promise<unknown>) => void; researchService?: ResearchService; researchLlm?: LlmClient; researchBridge?: GraphifyBridge; trustProxy?: boolean | number | string } = {}) {
   const offline = options.offline ?? /^(1|true)$/i.test(process.env.OFFLINE ?? '');
   const cacheDirectory = options.cacheDirectory ?? fileURLToPath(new URL('../.cache/', import.meta.url));
   const cache = !options.semanticService && !offline && process.env.S2_API_KEY && process.env.DATABASE_URL
@@ -36,15 +50,28 @@ export function createApp(options: { service?: PaperService; semanticService?: S
   const semanticSearchEnabled = Boolean(process.env.S2_API_KEY);
   const graphFallback = new GraphFallbackCoordinator(service, semanticService, semanticSearchEnabled && !offline);
   const defaultProvider: ProviderId = configuredProvider === 'semantic-scholar' && !semanticSearchEnabled ? 'openalex' : configuredProvider;
+  const research = options.researchService ?? new ResearchService({
+    cacheDirectory,
+    service,
+    semanticService,
+    defaultProvider,
+    semanticEnabled: semanticSearchEnabled,
+    llm: options.researchLlm,
+    bridge: options.researchBridge,
+  });
+  const gotrue = new GoTrueVerifier(process.env, { cacheDirectory });
+  const sessionStore = new ResearchSessionStore(cacheDirectory, offline ? undefined : process.env.DATABASE_URL);
+  const quotaStore = new DailyQuotaStore(cacheDirectory, offline ? undefined : process.env.DATABASE_URL);
   const app = express();
   app.disable('x-powered-by');
   app.set('query parser', 'simple');
-  app.set('trust proxy', false);
+  app.set('trust proxy', options.trustProxy ?? resolveTrustProxy(process.env.TRUST_PROXY));
   app.use(helmet({ contentSecurityPolicy: { directives: {
     defaultSrc: ["'self'"],
     scriptSrc: ["'self'", 'https://www.googletagmanager.com', "'unsafe-inline'"],
+    workerSrc: ["'self'", 'blob:'],
     styleSrc: ["'self'", "'unsafe-inline'"],
-    imgSrc: ["'self'", 'data:', 'https://www.google-analytics.com', 'https://*.google-analytics.com', 'https://*.googletagmanager.com'],
+    imgSrc: ["'self'", 'data:', 'https://lh3.googleusercontent.com', 'https://www.google-analytics.com', 'https://*.google-analytics.com', 'https://*.googletagmanager.com'],
     connectSrc: ["'self'", 'https://www.google-analytics.com', 'https://*.google-analytics.com', 'https://*.analytics.google.com', 'https://*.googletagmanager.com'],
     fontSrc: ["'self'"],
     objectSrc: ["'none'"],
@@ -80,10 +107,11 @@ export function createApp(options: { service?: PaperService; semanticService?: S
     if (active >= 16) return res.status(503).json({ error: 'Server is busy; try again shortly' });
     active++;
     const controller = new AbortController();
+    const timeoutMs = options.requestTimeoutMs ?? (req.path.startsWith('/research') ? 150000 : 60000);
     const deadline = setTimeout(() => {
       controller.abort(new ApiError(504, 'Request timed out; try again shortly'));
       if (!res.headersSent) res.status(504).json({ error: 'Request timed out; try again shortly' });
-    }, options.requestTimeoutMs ?? 60000);
+    }, timeoutMs);
     deadline.unref();
     let released = false;
     const cancel = () => controller.abort(new ApiError(499, 'Request closed'));
@@ -219,6 +247,8 @@ export function createApp(options: { service?: PaperService; semanticService?: S
     const body = await benchmarks.inPaper({ ...response, meta: { ...response.meta, provider: selected } }, signal);
     if (!res.writableEnded && !res.destroyed) res.json(body);
   }));
+  app.use('/api/research', createResearchRouter(research, { paperService: service, verifier: gotrue, quota: quotaStore }));
+  app.use('/api', createSessionRouter(gotrue, sessionStore, quotaStore));
   app.use('/api', (_req, res) => { res.status(404).json({ error: 'API route not found' }); res.locals.release(); });
   const dist = options.distPath ?? fileURLToPath(new URL('../dist/', import.meta.url));
   if (existsSync(`${dist}/index.html`)) {
@@ -250,7 +280,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   await service.ready;
   const host = process.env.HOST ?? '127.0.0.1';
   const server = app.listen(Number(rawPort), host, () => console.info(`OpenPapers backend listening on http://${host}:${rawPort}`));
-  server.requestTimeout = 60000;
+  server.requestTimeout = 180000;
   server.headersTimeout = 10000;
   server.keepAliveTimeout = 5000;
   for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, () => server.close(() => process.exit(0)));

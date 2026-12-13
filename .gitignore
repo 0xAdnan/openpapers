@@ -15,3 +15,8 @@ docs/COMPARISON.md
 .claude
 agent
 docs/
+.vercel
+.env*
+!.env.example
+!.env.docker.example
+.venv/

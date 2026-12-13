@@ -1,16 +1,16 @@
 import { createContext, useContext, useEffect, useRef, useState } from 'react';
 import type { FormEvent, ReactNode } from 'react';
 import { Link, NavLink, Route, Routes, useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
-import { ArrowLeft, ArrowRight, Bookmark, Check, ChevronDown, ChevronLeft, ChevronRight, Download, ExternalLink, FileText, Filter, FlaskConical, GitBranch, Github, Globe, GraduationCap, Info, Library, List, Menu, Network, Plus, Search, Share2, SlidersHorizontal, Trash2, X } from 'lucide-react';
+import { ArrowLeft, ArrowRight, Bookmark, BookOpen, Check, ChevronDown, ChevronLeft, ChevronRight, Download, ExternalLink, FileText, Filter, FlaskConical, GitBranch, Github, Globe, GraduationCap, Info, Library, List, Menu, Network, Plus, Search, Share2, SlidersHorizontal, Trash2, X } from 'lucide-react';
 import type { DataMeta, Example, GraphPaper, GraphResponse, Paper, SearchResponse } from '../shared/types';
 import { ExamplesSchema, GraphResponseSchema, PaperSchema, ProvidersSchema, SearchResponseSchema } from '../shared/schemas';
 import { paperProvider, providerRecordUrl, type ProviderId } from '../shared/providers';
 import { paperMatchScore, rankPapers } from '../shared/fuzzy';
 import { doiIdentifier } from '../shared/identifiers';
 import GraphCanvas from './components/GraphCanvas';
-import GraphPreview, { type FeaturedPreview } from './components/GraphPreview';
-import featuredPreviews from './featured-previews.json';
 import GraphShare from './components/GraphShare';
+import ResearchPage from './components/ResearchPage';
+import { fetchAuthConfig, finishGoogleCallback, hasOAuthCallbackParams } from './lib/auth';
 import { graphShareLink } from '../shared/share-link';
 import useGraphJob from './hooks/useGraphJob';
 import { GRAPH_RESULT_REFRESH_MS } from '../shared/graph-jobs';
@@ -72,7 +72,8 @@ export default function App() {
   const { data: config, error: providerError } = useApi<typeof ProvidersSchema._output>('/api/providers');
   const [chosen, setChosen] = useState<ProviderId>();
   const [params, setParams] = useSearchParams();
-  const { pathname } = useLocation();
+  const { pathname, search, hash } = useLocation();
+  const isOAuthLandingCallback = pathname !== '/auth/callback' && hasOAuthCallbackParams(search, hash);
   const rawProvider = pathname === '/' || pathname === '/search' ? params.get('provider') : null;
   const knownProvider = rawProvider === 'openalex' || rawProvider === 'semantic-scholar' ? rawProvider : undefined;
   const preferred = knownProvider ?? chosen;
@@ -109,21 +110,60 @@ export default function App() {
       else update();
     } catch { setMessage('Could not save: browser storage is unavailable or full.'); }
   }
+  const hideTopHeader = pathname === '/' || pathname === '/explore' || pathname === '/research' || pathname.startsWith('/c/');
   return <ProviderContext value={{ provider, searchProvider, config, error: providerError }}><LibraryContext value={{ papers, toggle, notify: setMessage }}>
     <a className="skip-link" href="#main">Skip to content</a>
-    <Header />
+    {!hideTopHeader && <Header />}
     <Routes>
-      <Route path="/" element={<Home />} />
+      <Route path="/" element={isOAuthLandingCallback ? <AuthCallbackPage /> : <ResearchPage />} />
+      <Route path="/c/:sessionId" element={<ResearchPage />} />
+      <Route path="/explore" element={<ResearchPage />} />
+      <Route path="/auth/callback" element={<AuthCallbackPage />} />
       <Route path="/search" element={<SearchPage />} />
       <Route path="/benchmarks" element={<BenchmarkPage />} />
       <Route path="/benchmarks/paper" element={<PaperBenchmarkPage />} />
+      <Route path="/research" element={<ResearchPage />} />
+      <Route path="/research/:topicId" element={<ResearchPage />} />
       <Route path="/graph/:ids/:view?" element={<Workspace />} />
       <Route path="/library" element={<LibraryPage />} />
       <Route path="/about" element={<About />} />
-      <Route path="*" element={<main id="main" className="reading-page"><h1>Page not found</h1><Link to="/">Return to search</Link></main>} />
+      <Route path="*" element={<main id="main" className="reading-page"><h1>Page not found</h1><Link to="/">Return to home</Link></main>} />
     </Routes>
     <div className={`toast ${message ? 'visible' : ''}`} role="status" aria-live="polite">{message && <><Check size={18} />{message}<button aria-label="Dismiss notification" onClick={() => setMessage('')}><X size={16} /></button></>}</div>
   </LibraryContext></ProviderContext>;
+}
+
+function AuthCallbackPage() {
+  const { search, hash } = useLocation();
+  const navigate = useNavigate();
+  const [error, setError] = useState('');
+
+  useEffect(() => {
+    let active = true;
+    void fetchAuthConfig()
+      .then(cfg => finishGoogleCallback(cfg, search, hash))
+      .then(() => {
+        if (active) navigate('/', { replace: true });
+      })
+      .catch(err => {
+        if (active) setError(err instanceof Error ? err.message : 'Sign-in could not be completed.');
+      });
+    return () => { active = false; };
+  }, [search, hash, navigate]);
+
+  return (
+    <main id="main" className="reading-page">
+      <h1>{error ? 'Sign-in failed' : 'Completing sign-in…'}</h1>
+      {error ? (
+        <>
+          <p>{error}</p>
+          <p style={{ marginTop: '14px' }}><Link to="/">Return to Open Papers</Link></p>
+        </>
+      ) : (
+        <p>Connecting your Google account and loading your research sessions.</p>
+      )}
+    </main>
+  );
 }
 
 function Brand() {
@@ -137,10 +177,12 @@ function GithubStar() {
 function Header() {
   const [open, setOpen] = useState(false);
   const { papers } = useContext(LibraryContext);
+  const { pathname } = useLocation();
+  const isUnifiedHome = pathname === '/' || pathname === '/research';
   return <header className="site-header">
     <Brand />
-    <div className="header-search"><SearchBox compact /></div>
-    <nav className={open ? 'header-nav is-open' : 'header-nav'} aria-label="Main navigation">
+    {!isUnifiedHome && <div className="header-search"><SearchBox compact /></div>}
+    <nav className={open ? 'header-nav is-open' : 'header-nav'} aria-label="Main navigation" style={isUnifiedHome ? { marginLeft: 'auto' } : undefined}>
       <NavLink to="/benchmarks" onClick={() => setOpen(false)}><FlaskConical size={17} />Benchmarks</NavLink>
       <NavLink to="/about" onClick={() => setOpen(false)}>About</NavLink>
       <NavLink to="/library" onClick={() => setOpen(false)}><Library size={17} />Library{papers.length > 0 && <span className="count">{papers.length}</span>}</NavLink>
@@ -191,56 +233,6 @@ function SearchBox({ compact = false, initial = '' }: { compact?: boolean; initi
       <button className="all-suggestions" type="button" onClick={() => { setFocused(false); setActive(-1); navigate(searchUrl(query.trim(), searchProvider!)); }}>See all paper suggestions <ArrowRight size={16} /></button>
     </div>}
   </div>;
-}
-
-function DecorativeGraph({ side }: { side: 'left' | 'right' }) {
-  const points = [[36, 40, 22], [136, 111, 15], [75, 179, 25], [211, 204, 12], [122, 256, 20], [267, 310, 30], [58, 337, 20], [220, 391, 25], [102, 433, 15], [271, 445, 29], [17, 250, 8], [159, 349, 9]];
-  return <svg className={`decorative-graph ${side}`} viewBox="0 0 320 500" aria-hidden="true"><g stroke="#638083" strokeWidth=".6" opacity=".55">{points.flatMap((point, i) => points.slice(i + 1).filter((_, j) => (i + j) % 3 !== 0).map((other, j) => <line key={`${i}-${j}`} x1={point[0]} y1={point[1]} x2={other[0]} y2={other[1]} />))}</g>{points.map((p, i) => <circle key={i} cx={p[0]} cy={p[1]} r={p[2]} fill={['#16585d', '#6c9699', '#c1d3d3', '#43888b'][i % 4]} opacity=".8" />)}</svg>;
-}
-
-const FEATURED = featuredPreviews as FeaturedPreview[];
-// Each hint runs a real sample search, so readers see which inputs work.
-const SEARCH_HINTS = [
-  { icon: <span className="try-doi" aria-hidden="true">doi</span>, label: 'Paper DOI', query: '10.1002/asi.21525' },
-  { icon: <FileText size={22} aria-hidden="true" />, label: 'arXiv', detail: 'Paper URL', query: 'https://arxiv.org/abs/1706.03762' },
-  { icon: <Search size={22} aria-hidden="true" />, label: 'Paper title', query: 'DeepFruits: A Fruit Detection System Using Deep Neural Networks' },
-  { icon: <Library size={22} aria-hidden="true" />, label: 'PubMed', detail: 'Paper URL', query: 'https://pubmed.ncbi.nlm.nih.gov/23287718/' },
-  { icon: <Network size={22} aria-hidden="true" />, label: 'Keywords', query: 'science mapping' },
-];
-
-function Home() {
-  const { searchProvider } = useContext(ProviderContext);
-  return <main id="main">
-    <section className="hero">
-      <div className="hero-decor"><DecorativeGraph side="left" /><DecorativeGraph side="right" /></div>
-      <div className="hero-content"><div className="eyebrow"><span className="status-dot" />LITERATURE DISCOVERY, OPEN TO EVERYONE</div>
-        <h1>Explore academic papers<br />in a visual graph</h1>
-        <p className="hero-subtitle">Start with one paper. Discover the research around it.</p>
-        <SearchBox />
-        <p className="search-hint">Free to use. No account or subscription.</p>
-      </div>
-    </section>
-    <section className="try-section content-width" aria-labelledby="try-heading">
-      <h2 id="try-heading">You can try:</h2>
-      <ul className="try-list">{SEARCH_HINTS.map(hint => <li key={hint.label}><Link to={searchUrl(hint.query, searchProvider ?? 'openalex')} title={`Example: ${hint.query}`}>{hint.icon}<strong>{hint.label}</strong>{hint.detail && <span>{hint.detail}</span>}</Link></li>)}</ul>
-    </section>
-    <section className="examples-section content-width" aria-labelledby="examples-heading">
-      <div className="section-top"><h2 id="examples-heading">Or start with one of our example graphs</h2></div>
-      <div className="example-grid">{FEATURED.map(example => <Link className="example-card" key={example.id} to={graphUrl([example.id])}><GraphPreview preview={example} /><h3>{example.title} <span className="example-meta">({example.author}, {example.year})</span></h3></Link>)}</div>
-    </section>
-    <section className="benchmark-entry content-width" aria-labelledby="benchmark-entry-heading">
-      <FlaskConical size={25} aria-hidden="true" />
-      <div><h2 id="benchmark-entry-heading">Benchmark papers</h2></div>
-      <Link className="secondary" to="/benchmarks">Find benchmark papers <ArrowRight size={17} /></Link>
-    </section>
-    <section className="use-cases content-width"><h2>A new perspective on your research</h2><div className="use-case-grid">
-      <article><Network size={25} /><h3>Get a visual overview of a field</h3><p>Build a neighborhood around a paper. Similar papers cluster together, helping you see the foundations and directions of a research area.</p></article>
-      <article><GitBranch size={25} /><h3>Find the work before and after</h3><p>Explore the references shared by your graph, then discover papers that build on many of those works.</p></article>
-      <article><Bookmark size={25} /><h3>Build your bibliography</h3><p>Save interesting papers on your device and export their citations. Your library stays yours, without an account.</p></article>
-    </div></section>
-    <section className="open-strip content-width"><div><FlaskConical size={27} /><h2>Free, open source, and open to inspection.</h2></div><GithubStar /></section>
-    <Footer />
-  </main>;
 }
 
 function DataBadge({ meta }: { meta: DataMeta }) {
@@ -512,7 +504,7 @@ function Workspace() {
       <Link className={currentView === 'prior' ? 'active' : ''} to={`${graphUrl(requestedOrigins, 'prior')}?${params}`}><GitBranch size={17} /><span>Prior<span className="desktop-word"> works</span></span></Link>
       <Link className={currentView === 'derivative' ? 'active' : ''} to={`${graphUrl(requestedOrigins, 'derivative')}?${params}`}><Plus size={17} /><span>Derivative<span className="desktop-word"> works</span></span></Link>
       <Link className={currentView === 'list' ? 'active' : ''} to={`${graphUrl(requestedOrigins, 'list')}?${params}`}><List size={17} /><span>List<span className="desktop-word"> view</span></span></Link>
-    </nav><div className="workspace-actions"><button className={filterCount ? 'active' : ''} onClick={() => setDialog('filters')} aria-label="Filter papers"><SlidersHorizontal size={18} /><span>Filters{filterCount ? ` (${filterCount})` : ''}</span></button><button className="graph-share-trigger" onClick={() => setDialog('share')} disabled={!data} aria-label="Share graph"><Share2 size={18} /><span>Share</span></button><button onClick={() => setDialog('export')} aria-label="Export graph"><Download size={18} /></button></div></div>
+    </nav><div className="workspace-actions">{data?.nodes[0] && <Link className="secondary small" to={`/research?topic=${encodeURIComponent(data.nodes[0].title)}&seeds=${encodeURIComponent(graphOrigins.join(','))}`} aria-label="Open in topic research" style={{ minHeight: '34px', padding: '5px 10px', fontSize: '12px' }}><BookOpen size={15} /><span>Topic graph</span></Link>}<button className={filterCount ? 'active' : ''} onClick={() => setDialog('filters')} aria-label="Filter papers"><SlidersHorizontal size={18} /><span>Filters{filterCount ? ` (${filterCount})` : ''}</span></button><button className="graph-share-trigger" onClick={() => setDialog('share')} disabled={!data} aria-label="Share graph"><Share2 size={18} /><span>Share</span></button><button onClick={() => setDialog('export')} aria-label="Export graph"><Download size={18} /></button></div></div>
     {expansionEnabled && (expansion.available || expansion.id || expansion.creating || expansion.error) && <section className={`jobs-banner ${expansion.error || job?.state === 'failed' ? 'jobs-error' : ''}`} aria-label="Research expansion">
       <div className="jobs-content" role="status" aria-live="polite">
         <strong>{expansion.creating ? 'Starting research expansion...' : !expansion.watching ? 'Research updates hidden' : job ? ({ queued: 'Research expansion queued', running: job.phase === 'acquire' ? 'Acquiring research candidates' : job.phase === 'score' ? 'Scoring acquired candidates' : 'Publishing research graph', paused: 'Research expansion paused', completed: 'Research expansion complete', failed: 'Research expansion failed' }[job.state]) : expansion.id ? 'Resuming research expansion...' : 'Quick graph coverage'}</strong>

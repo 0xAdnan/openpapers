@@ -6,7 +6,31 @@ VERCEL ?= npx --yes vercel@63.1.2
 VERCEL_SCOPE ?= 0xadnans-projects
 VERCEL_PROJECT ?= openpapers
 
-.PHONY: help install dev frontend backend worker migrate build build-frontend build-backend test test-e2e check previews link deploy deploy-frontend deploy-backend deploy-checked deploy-prebuilt preview logs status push
+# ── Self-Hosted VPS (set VPS_HOST and optional VPS_USER in gitignored .env) ──
+VPS_HOST    ?= $(shell grep -E '^VPS_HOST=' .env 2>/dev/null | head -n1 | cut -d= -f2-)
+VPS_USER    ?= $(or $(shell grep -E '^VPS_USER=' .env 2>/dev/null | head -n1 | cut -d= -f2-),ubuntu)
+VPS_DIR     ?= /opt/openpapers
+VPS_SSH_KEY ?= ~/.ssh/id_ed25519
+SSH_CMD     := ssh -i $(VPS_SSH_KEY) -o BatchMode=yes $(VPS_USER)@$(VPS_HOST)
+COMPOSE_VPS := docker compose -f docker-compose.yml -f docker-compose.vps.yml --env-file .env.docker
+REQUIRE_VPS := @test -n "$(VPS_HOST)" || { echo "ERROR: Set VPS_HOST=<your-vps-host> in .env or environment" >&2; exit 1; }
+
+RSYNC_EXCLUDES := \
+	--exclude '.git' \
+	--exclude 'node_modules' \
+	--exclude '.venv' \
+	--exclude 'dist' \
+	--exclude '.cache' \
+	--exclude 'rea' \
+	--exclude 'test-results' \
+	--exclude 'playwright-report' \
+	--exclude '.vercel' \
+	--exclude '.env' \
+	--exclude '.env.local' \
+	--exclude '.env.docker' \
+	--exclude '.env.production'
+
+.PHONY: help install dev frontend backend worker migrate build build-frontend build-backend test test-e2e check previews docker-up docker-down docker-logs vps-sync deploy deploy-vps deploy-frontend deploy-backend deploy-checked vps-status vps-logs vps-health vps-restart vps-down vps-ssh link deploy-vercel deploy-prebuilt preview vercel-logs vercel-status logs status push
 
 help:
 	@printf '%s\n' \
@@ -17,12 +41,18 @@ help:
 	  'make migrate          Apply graph migrations (requires DATABASE_URL)' \
 	  'make build            Build frontend and Vercel API bundle' \
 	  'make check            Run backend tests, build, and browser tests' \
-	  'make deploy           Deploy frontend + API together, build on Vercel' \
-	  'make deploy-checked   Verify locally before deploying' \
-	  'make deploy-prebuilt  Build locally and upload prebuilt production output' \
-	  'make preview          Create a Vercel preview deployment' \
-	  'make link             Link this directory to the Vercel project' \
-	  'make status / logs    Inspect the project or deployment logs' \
+	  'make docker-up        Start local Docker stack on http://127.0.0.1:8080' \
+	  'make docker-down      Stop local Docker stack' \
+	  'make deploy           Sync & deploy Open Papers Docker stack to VPS (/opt/openpapers)' \
+	  'make deploy-checked   Run backend tests, then deploy to VPS' \
+	  'make vps-sync         Sync code to VPS without restarting containers' \
+	  'make vps-status       Show Open Papers VPS containers + live CPU/RAM usage' \
+	  'make vps-logs         Tail Open Papers VPS logs (override service: SVC=app)' \
+	  'make vps-health       Verify /api/health and /api/auth/config on VPS' \
+	  'make vps-restart      Restart VPS containers without rebuilding (optional: SVC=app)' \
+	  'make vps-down         Stop Open Papers containers on VPS' \
+	  'make vps-ssh          Open an SSH shell on the VPS in /opt/openpapers' \
+	  'make deploy-vercel    Legacy Vercel production deploy' \
 	  'make push             Push committed changes to origin/main (no auto-commit)'
 
 install:
@@ -67,16 +97,77 @@ check:
 previews:
 	$(NODE) --import tsx scripts/build-featured.ts
 
+# ── Local Docker ──────────────────────────────────────────────────────────────
+
+docker-up:
+	docker compose --env-file .env.docker up --build -d
+
+docker-down:
+	docker compose --env-file .env.docker down
+
+docker-logs:
+	docker compose --env-file .env.docker logs -f --tail=100 $(SVC)
+
+# ── Self-Hosted VPS Deployment ────────────────────────────────────────────────
+
+vps-sync:
+	$(REQUIRE_VPS)
+	$(SSH_CMD) "mkdir -p $(VPS_DIR)"
+	rsync -az --delete $(RSYNC_EXCLUDES) -e "ssh -i $(VPS_SSH_KEY) -o BatchMode=yes" ./ $(VPS_USER)@$(VPS_HOST):$(VPS_DIR)/
+
+deploy deploy-vps deploy-frontend deploy-backend: vps-sync
+	$(REQUIRE_VPS)
+	$(SSH_CMD) "set -euo pipefail; cd $(VPS_DIR); \
+		if [ ! -f .env.docker ]; then echo 'ERROR: Missing $(VPS_DIR)/.env.docker on VPS (copy .env.docker.example and fill secrets)' >&2; exit 1; fi; \
+		$(COMPOSE_VPS) up --build -d --remove-orphans; \
+		echo '==> Waiting for Open Papers health check...'; \
+		for i in \$$(seq 1 30); do \
+			if $(COMPOSE_VPS) exec -T caddy wget -qO- http://127.0.0.1:80/api/health >/dev/null 2>&1; then \
+				echo '==> Open Papers is healthy!'; \
+				$(COMPOSE_VPS) ps; \
+				exit 0; \
+			fi; \
+			sleep 2; \
+		done; \
+		echo 'ERROR: Open Papers health check timed out' >&2; \
+		$(COMPOSE_VPS) logs --tail=50 app caddy postgres; \
+		exit 1"
+
+deploy-checked:
+	$(MAKE) test
+	$(MAKE) deploy
+
+vps-status status:
+	$(REQUIRE_VPS)
+	$(SSH_CMD) "cd $(VPS_DIR) && $(COMPOSE_VPS) ps && docker stats --no-stream --format 'table {{.Name}}\t{{.CPUPerc}}\t{{.MemUsage}}\t{{.MemPerc}}' \$$($(COMPOSE_VPS) ps -q)"
+
+vps-logs logs:
+	$(REQUIRE_VPS)
+	$(SSH_CMD) "cd $(VPS_DIR) && $(COMPOSE_VPS) logs -f --tail=100 $(SVC)"
+
+vps-health:
+	$(REQUIRE_VPS)
+	$(SSH_CMD) "cd $(VPS_DIR) && $(COMPOSE_VPS) exec -T caddy wget -qO- http://127.0.0.1:80/api/health && echo '' && $(COMPOSE_VPS) exec -T caddy wget -qO- http://127.0.0.1:80/api/auth/config && echo ''"
+
+vps-restart:
+	$(REQUIRE_VPS)
+	$(SSH_CMD) "cd $(VPS_DIR) && $(COMPOSE_VPS) restart $(SVC)"
+
+vps-down:
+	$(REQUIRE_VPS)
+	$(SSH_CMD) "cd $(VPS_DIR) && $(COMPOSE_VPS) down"
+
+vps-ssh:
+	$(REQUIRE_VPS)
+	ssh -i $(VPS_SSH_KEY) -t $(VPS_USER)@$(VPS_HOST) "cd $(VPS_DIR) && exec \$$SHELL -l"
+
+# ── Legacy Vercel Targets ─────────────────────────────────────────────────────
+
 link:
 	$(VERCEL) link --project $(VERCEL_PROJECT) --scope $(VERCEL_SCOPE) --yes
 
-# Frontend and API use one project; these aliases intentionally deploy both.
-deploy deploy-frontend deploy-backend:
+deploy-vercel:
 	$(VERCEL) deploy --prod --yes --scope $(VERCEL_SCOPE)
-
-deploy-checked:
-	$(MAKE) check
-	$(MAKE) deploy
 
 deploy-prebuilt:
 	$(VERCEL) pull --yes --environment=production --scope $(VERCEL_SCOPE)
@@ -86,10 +177,10 @@ deploy-prebuilt:
 preview:
 	$(VERCEL) deploy --yes --scope $(VERCEL_SCOPE)
 
-logs:
+vercel-logs:
 	$(VERCEL) logs https://openpapers-psi.vercel.app --no-follow --scope $(VERCEL_SCOPE)
 
-status:
+vercel-status:
 	$(VERCEL) project inspect $(VERCEL_PROJECT) --scope $(VERCEL_SCOPE)
 
 push:

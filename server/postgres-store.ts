@@ -63,7 +63,7 @@ export function graphPostgresPoolConfig(databaseUrl: string, options: Pick<Postg
   if (!['postgres:', 'postgresql:'].includes(url.protocol) || !url.hostname || !url.pathname.slice(1)) {
     throw new Error('Invalid graph database URL');
   }
-  const local = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname.toLowerCase());
+  const local = ['localhost', '127.0.0.1', '[::1]', 'postgres'].includes(url.hostname.toLowerCase());
   const sslMode = url.searchParams.get('sslmode');
   if (local && sslMode && !['disable', 'verify-full'].includes(sslMode)) throw new Error('Local graph database sslmode must be disable or verify-full');
   if (!local && sslMode && sslMode !== 'verify-full') throw new Error('Remote graph database requires verified TLS (sslmode=verify-full)');

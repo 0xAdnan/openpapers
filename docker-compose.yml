@@ -1,0 +1,80 @@
+name: openpapers
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    mem_limit: 512m
+    cpus: 1.0
+    command: ["postgres", "-c", "shared_buffers=128MB", "-c", "max_connections=50"]
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-openpapers}
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env.docker}
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+      - ./docker/init-db.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres} -d ${POSTGRES_DB:-openpapers}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  app:
+    build:
+      context: .
+      target: app
+    restart: unless-stopped
+    mem_limit: 1536m
+    cpus: 2.0
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      NODE_ENV: production
+      NODE_OPTIONS: --max-old-space-size=512
+      HOST: 0.0.0.0
+      PORT: 3001
+      TRUST_PROXY: ${TRUST_PROXY:-1}
+      PUBLIC_ORIGIN: ${PUBLIC_ORIGIN:-http://localhost:8080}
+      GRAPHIFY_MAX_CONCURRENCY: ${GRAPHIFY_MAX_CONCURRENCY:-2}
+      RESEARCH_CACHE_MAX_MB: ${RESEARCH_CACHE_MAX_MB:-1024}
+      RESEARCH_CACHE_MAX_AGE_DAYS: ${RESEARCH_CACHE_MAX_AGE_DAYS:-14}
+      DATABASE_URL: postgres://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-openpapers}?sslmode=disable
+      AUTH_JWT_SECRET: ${AUTH_JWT_SECRET:?Set AUTH_JWT_SECRET (32+ chars) in .env.docker}
+      GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
+      GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:-}
+      PAPERS_API_KEY: ${PAPERS_API_KEY:-}
+      S2_API_KEY: ${S2_API_KEY:-}
+      GITHUB_TOKEN: ${GITHUB_TOKEN:-}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
+      FREE_DAILY_MESSAGES: ${FREE_DAILY_MESSAGES:-0}
+      FREE_GLOBAL_DAILY_MESSAGES: ${FREE_GLOBAL_DAILY_MESSAGES:-0}
+    volumes:
+      - app_cache:/app/.cache
+
+  caddy:
+    build:
+      context: .
+      target: web
+    restart: unless-stopped
+    mem_limit: 128m
+    cpus: 0.5
+    depends_on:
+      - app
+    environment:
+      SITE_ADDRESS: ${SITE_ADDRESS:-:80}
+    ports:
+      - "127.0.0.1:${HTTP_PORT:-8080}:80"
+    volumes:
+      - caddy_data:/data
+      - caddy_config:/config
+
+volumes:
+  pg_data:
+  app_cache:
+  caddy_data:
+  caddy_config:

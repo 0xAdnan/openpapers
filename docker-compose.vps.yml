@@ -1,0 +1,33 @@
+# Co-hosting override for VPS where an outer Caddy/reverse proxy already binds host ports 80/443
+# and routes traffic over a shared external Docker network (set PROXY_NETWORK in .env.docker).
+#
+# Run:
+#   docker compose -f docker-compose.yml -f docker-compose.vps.yml --env-file .env.docker up --build -d
+#
+# In your outer Caddyfile, add:
+#   openpapers.yourdomain.com {
+#       reverse_proxy openpapers-web:80 {
+#           flush_interval -1
+#       }
+#   }
+
+services:
+  app:
+    environment:
+      # Two proxy hops: outer Caddy -> Open Papers Caddy -> Express
+      TRUST_PROXY: ${TRUST_PROXY:-2}
+
+  caddy:
+    ports: !reset []
+    environment:
+      SITE_ADDRESS: ":80"
+    networks:
+      default:
+      reverse_proxy:
+        aliases:
+          - openpapers-web
+
+networks:
+  reverse_proxy:
+    external: true
+    name: ${PROXY_NETWORK:-proxy_internal}

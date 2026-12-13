@@ -97,8 +97,16 @@ export async function pdfText(data: Uint8Array, signal: AbortSignal): Promise<st
         signal.removeEventListener('abort', abort);
         if (error) reject(error); else resolve(text!);
       };
-      worker.once('message', message => typeof message?.text === 'string' && message.text.length <= 500000
-        ? finish(undefined, message.text) : finish(new Error('PDF text unavailable')));
+      const onMessage = (message: unknown) => {
+        if (!message || typeof message !== 'object') return;
+        // Node's `--watch` mode emits internal `{ 'watch:import': [...] }` messages on Worker ports.
+        if (!('text' in message) && !('error' in message)) return;
+        worker.off('message', onMessage);
+        const text = (message as { text?: unknown }).text;
+        if (typeof text === 'string' && text.length <= 500000) finish(undefined, text);
+        else finish(new Error('PDF text unavailable'));
+      };
+      worker.on('message', onMessage);
       worker.once('error', error => finish(error));
       worker.once('exit', () => finish(new Error('PDF worker exited')));
     });
