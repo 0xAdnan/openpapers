@@ -509,7 +509,8 @@ export class ChatGPTWebAuth {
   }
 
   async loadModelsForSession(session: ChatGPTWebSession): Promise<Array<{ id: string; label: string }>> {
-    const cacheKey = `${session.apiMode ?? 'codex'}:${session.accountId || session.email || 'anon'}`;
+    const tokenKey = createHash('sha256').update(session.access).digest('hex').slice(0, 16);
+    const cacheKey = `${session.apiMode ?? 'codex'}:${session.accountId || session.email || tokenKey}`;
     const cached = this.modelCache.get(cacheKey);
     if (cached && Date.now() - cached.at < 5 * 60_000) return cached.models;
 

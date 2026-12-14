@@ -62,12 +62,15 @@ import ModelSettingsModal, {
   type StoredModelPrefs,
 } from './ModelSettingsModal';
 import {
+  AUTH_STORAGE_KEY,
+  clearGuestSessions,
   fetchAuthConfig,
   getValidAccessToken,
   listUserSessions,
   loadStoredAuth,
   loadUserSession,
   persistUserSession,
+  purgeLegacyLocalSessions,
   removeUserSession,
   signOutGoTrue,
   startGoogleSignIn,
@@ -154,6 +157,13 @@ function firstAuthor(paper: ResearchPaper): string {
   const raw = paper.authors[0]?.trim();
   if (!raw) return 'Unknown';
   return raw.includes(',') ? raw.split(',')[0].trim() : (raw.split(/\s+/).at(-1) ?? raw);
+}
+
+function createTopicSessionId(topicId: string): string {
+  const bytes = new Uint8Array(6);
+  crypto.getRandomValues(bytes);
+  const rand = Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
+  return `sess_${topicId.slice(0, 48)}_${rand}`;
 }
 
 function safeHref(value: string | null | undefined): string | undefined {
@@ -643,21 +653,88 @@ export default function ResearchPage() {
     setHomeView(pathname === '/explore' ? 'explore' : 'prompt');
   }, [pathname]);
 
+  const clearAllSessionUiState = (redirectToHome = false) => {
+    setSavedSessions([]);
+    setRecentTopics([]);
+    setQuota(null);
+    setHomeChatTurns([]);
+    setHomePendingBySession({});
+    setHomeActiveTopicId(undefined);
+    setHomeActiveMapSummary(null);
+    setHomeSessionId(undefined);
+    homeSessionIdRef.current = undefined;
+    loadedRouteSessionRef.current = undefined;
+    setAnswers([]);
+    setTopicInput('');
+    setBuildError('');
+    setQaError('');
+    if (redirectToHome && (pathname.startsWith('/c/') || (pathname.startsWith('/research/') && searchParams.has('session')))) {
+      navigate('/', { replace: true });
+    }
+  };
+
+  // Sync auth state across tabs (if user signs out or switches accounts in another tab, clear immediately)
+  useEffect(() => {
+    const onStorage = (event: StorageEvent) => {
+      if (event.key !== AUTH_STORAGE_KEY) return;
+      const next = loadStoredAuth();
+      setUserSession(next);
+      clearAllSessionUiState(true);
+      if (next && authReady) {
+        void listUserSessions(authConfig).then(setSavedSessions);
+      }
+    };
+    window.addEventListener('storage', onStorage);
+    return () => window.removeEventListener('storage', onStorage);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [authConfig, authReady, pathname, searchParams]);
+
   useEffect(() => {
     let active = true;
+    purgeLegacyLocalSessions();
     void fetchAuthConfig().then(async cfg => {
       if (!active) return;
       setAuthConfig(cfg);
+      const token = await getValidAccessToken(cfg);
+      if (!active) return;
+      if (!token) {
+        setUserSession(null);
+        setQuota(null);
+        setRecentTopics([]);
+      } else {
+        setUserSession(loadStoredAuth());
+      }
       setAuthReady(true);
       const list = await listUserSessions(cfg);
-      if (active) setSavedSessions(list);
-      const token = await getValidAccessToken(cfg);
+      if (!active) return;
+      if (token && !loadStoredAuth()) {
+        // Token was rejected (401) by /api/sessions
+        setUserSession(null);
+        setQuota(null);
+        setRecentTopics([]);
+        setSavedSessions([]);
+        return;
+      }
+      setSavedSessions(list);
       if (token) {
         fetch('/api/quota', { headers: { Authorization: `Bearer ${token}` } })
           .then(r => r.json())
           .then(body => {
             if (active && body?.signedIn) {
               setQuota({ used: Number(body.used ?? 0), limit: Number(body.limit ?? 50), remaining: Number(body.remaining ?? 0) });
+            }
+          })
+          .catch(() => {});
+
+        fetch('/api/research/topics', { headers: { Authorization: `Bearer ${token}` } })
+          .then(r => r.json())
+          .then(body => {
+            if (active && Array.isArray(body?.topics)) {
+              const valid = body.topics
+                .map((t: unknown) => ResearchTopicSummarySchema.safeParse(t))
+                .filter((r: { success: boolean }) => r.success)
+                .map((r: { data: ResearchTopicSummary }) => r.data);
+              setRecentTopics(valid);
             }
           })
           .catch(() => {});
@@ -671,27 +748,17 @@ export default function ResearchPage() {
       })
       .catch(() => {});
 
-    fetch('/api/research/topics')
-      .then(r => r.json())
-      .then(body => {
-        if (Array.isArray(body?.topics)) {
-          const valid = body.topics
-            .map((t: unknown) => ResearchTopicSummarySchema.safeParse(t))
-            .filter((r: { success: boolean }) => r.success)
-            .map((r: { data: ResearchTopicSummary }) => r.data);
-          setRecentTopics(valid);
-        }
-      })
-      .catch(() => {});
-
     return () => {
       active = false;
     };
   }, [topicId]);
 
+  const activeTopicSessionRef = useRef<string | null>(null);
+
   useEffect(() => {
     if (!topicId) {
       setGraph(null);
+      activeTopicSessionRef.current = null;
       return;
     }
     let cancelled = false;
@@ -703,6 +770,7 @@ export default function ResearchPage() {
     setPathResult(null);
     setAnswers([]);
     setQaError('');
+    activeTopicSessionRef.current = searchParams.get('session');
 
     fetch(`/api/research/topics/${encodeURIComponent(topicId)}`)
       .then(async res => {
@@ -715,13 +783,6 @@ export default function ResearchPage() {
       .then(data => {
         if (!cancelled) {
           setGraph(data);
-          // Restore saved Q&A conversation for this session/topic
-          const sid = searchParams.get('session') || `sess_${data.meta.topicId}`;
-          void loadUserSession(authConfig, sid).then(saved => {
-            if (!cancelled && saved?.answers?.length) {
-              setAnswers(saved.answers);
-            }
-          });
         }
       })
       .catch(err => {
@@ -732,7 +793,25 @@ export default function ResearchPage() {
       });
 
     return () => { cancelled = true; };
+  // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [topicId]);
+
+  // Restore saved Q&A conversation only after auth is ready and only for an explicitly attached session ID
+  useEffect(() => {
+    if (!topicId || !graph || !authReady) return;
+    const sid = searchParams.get('session');
+    if (!sid) {
+      setAnswers([]);
+      return;
+    }
+    let cancelled = false;
+    void loadUserSession(authConfig, sid).then(saved => {
+      if (!cancelled) {
+        setAnswers(saved?.answers ?? []);
+      }
+    });
+    return () => { cancelled = true; };
+  }, [topicId, graph, authReady, authConfig, searchParams]);
 
   // Allow opening directly from a Paper Graph via /research?topic=...&seeds=W1,W2
   useEffect(() => {
@@ -824,7 +903,8 @@ export default function ResearchPage() {
       if (!built) throw new Error('The server did not return a topic graph.');
       const resolved = built as ResearchTopicGraph;
       setGraph(resolved);
-      const sid = `sess_${resolved.meta.topicId}`;
+      const sid = createTopicSessionId(resolved.meta.topicId);
+      activeTopicSessionRef.current = sid;
       const nowIso = new Date().toISOString();
       await persistUserSession(authConfig, {
         sessionId: sid,
@@ -892,11 +972,21 @@ export default function ResearchPage() {
 
     const loaded = await loadUserSession(authConfig, item.sessionId);
     if (homeSessionIdRef.current !== item.sessionId) return;
+    if (!loaded) {
+      loadedRouteSessionRef.current = undefined;
+      setHomeSessionId(undefined);
+      homeSessionIdRef.current = undefined;
+      setHomeChatTurns([]);
+      setHomeActiveTopicId(undefined);
+      setHomeActiveMapSummary(null);
+      if (pathname !== '/') navigate('/', { replace: true });
+      return;
+    }
 
-    const effectiveTopicId = loaded?.topicId || item.topicId;
-    const effectivePaperCount = loaded?.paperCount ?? item.paperCount;
-    const effectiveThemeCount = loaded?.themeCount ?? item.themeCount;
-    const effectiveTitle = loaded?.title || item.title;
+    const effectiveTopicId = loaded.topicId || item.topicId;
+    const effectivePaperCount = loaded.paperCount ?? item.paperCount;
+    const effectiveThemeCount = loaded.themeCount ?? item.themeCount;
+    const effectiveTitle = loaded.title || item.title;
     const hasMap = Boolean(effectiveTopicId && effectiveTopicId !== 'chat-general' && (effectivePaperCount > 0 || effectiveThemeCount > 0));
     if (hasMap) {
       setHomeActiveTopicId(effectiveTopicId);
@@ -1161,8 +1251,9 @@ export default function ResearchPage() {
 
   async function handleGoogleLogout() {
     await signOutGoTrue(authConfig);
+    clearGuestSessions();
     setUserSession(null);
-    setSavedSessions(await listUserSessions(authConfig));
+    clearAllSessionUiState(true);
   }
 
   async function handleDeleteSession(sessionId: string) {
@@ -1293,7 +1384,11 @@ export default function ResearchPage() {
         const resolved: ResearchAnswer = { ...(finalAnswer as ResearchAnswer), question: clean };
         const nextAnswers = [...answers, resolved];
         setAnswers(nextAnswers);
-        const sid = searchParams.get('session') || `sess_${graph.meta.topicId}`;
+        let sid = searchParams.get('session') || activeTopicSessionRef.current;
+        if (!sid) {
+          sid = createTopicSessionId(graph.meta.topicId);
+          activeTopicSessionRef.current = sid;
+        }
         const nowIso = new Date().toISOString();
         void persistUserSession(authConfig, {
           sessionId: sid,
@@ -1661,18 +1756,7 @@ export default function ResearchPage() {
                   </button>
                 </div>
               ))}
-              {savedSessions.length === 0 && recentTopics.slice(0, 8).map(item => (
-                <div key={item.topicId} className="op-home-session-row">
-                  <Link
-                    to={`/research/${encodeURIComponent(item.topicId)}`}
-                    className="op-home-session-link"
-                    title={item.topic}
-                  >
-                    {item.topic}
-                  </Link>
-                </div>
-              ))}
-              {!userSession && savedSessions.length === 0 && recentTopics.length === 0 && (
+              {!userSession && savedSessions.length === 0 && (
                 <button
                   type="button"
                   className="op-home-sync-hint"
@@ -1681,6 +1765,11 @@ export default function ResearchPage() {
                 >
                   Sign in to sync history
                 </button>
+              )}
+              {userSession && savedSessions.length === 0 && (
+                <div className="op-home-sync-hint" style={{ cursor: 'default' }}>
+                  No sessions yet
+                </div>
               )}
             </div>
           </div>
@@ -1796,7 +1885,9 @@ export default function ResearchPage() {
                         </span>
                       </div>
                       <Link
-                        to={`/research/${encodeURIComponent(homeActiveMapSummary.topicId)}?session=${encodeURIComponent(homeSessionId || `sess_${homeActiveMapSummary.topicId}`)}`}
+                        to={homeSessionId
+                          ? `/research/${encodeURIComponent(homeActiveMapSummary.topicId)}?session=${encodeURIComponent(homeSessionId)}`
+                          : `/research/${encodeURIComponent(homeActiveMapSummary.topicId)}`}
                         className="research-pill-primary"
                         style={{ minHeight: '34px', padding: '0 14px', fontSize: '12.5px' }}
                       >
@@ -1818,7 +1909,9 @@ export default function ResearchPage() {
                             <span>{turn.topicGraph.meta.paperCount} papers · {turn.topicGraph.meta.communityCount} themes</span>
                           </div>
                           <Link
-                            to={`/research/${encodeURIComponent(turn.topicGraph.meta.topicId)}?session=${encodeURIComponent(homeSessionId || `sess_${turn.topicGraph.meta.topicId}`)}`}
+                            to={homeSessionId
+                              ? `/research/${encodeURIComponent(turn.topicGraph.meta.topicId)}?session=${encodeURIComponent(homeSessionId)}`
+                              : `/research/${encodeURIComponent(turn.topicGraph.meta.topicId)}`}
                             className="research-pill-primary"
                             style={{ minHeight: '34px', padding: '0 14px', fontSize: '12.5px' }}
                           >
@@ -2273,7 +2366,7 @@ export default function ResearchPage() {
             <div className="op-home-explore-view">
               <div className="op-home-explore-head">
                 <h1>Explore</h1>
-                <p>Starter topics, example citation graphs, and cached literature maps.</p>
+                <p>Starter topics and example citation graphs.</p>
               </div>
 
               <section aria-label="Starter topics">
@@ -2311,9 +2404,9 @@ export default function ResearchPage() {
                 </div>
               </section>
 
-              {recentTopics.length > 0 && (
-                <section aria-label="Recent topic maps">
-                  <div className="research-section-label">Recent topic maps</div>
+              {userSession && recentTopics.length > 0 && (
+                <section aria-label="Your recent topic maps">
+                  <div className="research-section-label">Your recent topic maps</div>
                   <div className="research-recent-list">
                     {recentTopics.map(item => (
                       <Link key={item.topicId} to={`/research/${item.topicId}`} className="research-recent-item">

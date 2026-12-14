@@ -59,9 +59,27 @@ export interface SavedSessionSummary {
   updatedAt: string;
 }
 
-const AUTH_STORAGE_KEY = 'open-papers-gotrue-session';
+export const AUTH_STORAGE_KEY = 'open-papers-gotrue-session';
 const PKCE_VERIFIER_KEY = 'open-papers-gotrue-pkce-verifier';
-const LOCAL_SESSIONS_KEY = 'open-papers-local-sessions-v1';
+const LEGACY_LOCAL_SESSIONS_KEY = 'open-papers-local-sessions-v1';
+const GUEST_SESSIONS_KEY = 'open-papers-guest-sessions-v1';
+
+export function purgeLegacyLocalSessions() {
+  try {
+    localStorage.removeItem(LEGACY_LOCAL_SESSIONS_KEY);
+  } catch {
+    // Ignore
+  }
+}
+
+export function clearGuestSessions() {
+  purgeLegacyLocalSessions();
+  try {
+    sessionStorage.removeItem(GUEST_SESSIONS_KEY);
+  } catch {
+    // Ignore
+  }
+}
 
 function base64Url(bytes: Uint8Array): string {
   let binary = '';
@@ -111,7 +129,13 @@ export async function fetchAuthConfig(): Promise<AuthPublicConfig> {
 export function loadStoredAuth(): GoTrueSession | null {
   try {
     const raw = JSON.parse(localStorage.getItem(AUTH_STORAGE_KEY) ?? 'null') as GoTrueSession | null;
-    if (raw?.accessToken && raw?.user?.id) return raw;
+    if (raw?.accessToken && raw?.user?.id) {
+      if (typeof raw.expiresAt === 'number' && raw.expiresAt <= Date.now() && !raw.refreshToken) {
+        localStorage.removeItem(AUTH_STORAGE_KEY);
+        return null;
+      }
+      return raw;
+    }
   } catch {
     // Ignore
   }
@@ -120,8 +144,17 @@ export function loadStoredAuth(): GoTrueSession | null {
 
 export function saveStoredAuth(session: GoTrueSession | null) {
   try {
+    const prev = localStorage.getItem(AUTH_STORAGE_KEY);
     if (session) localStorage.setItem(AUTH_STORAGE_KEY, JSON.stringify(session));
     else localStorage.removeItem(AUTH_STORAGE_KEY);
+    const prevUserId = (() => {
+      try { return (JSON.parse(prev ?? 'null') as GoTrueSession | null)?.user?.id ?? null; } catch { return null; }
+    })();
+    if (prevUserId !== (session?.user?.id ?? null)) {
+      clearGuestSessions();
+    } else {
+      purgeLegacyLocalSessions();
+    }
   } catch {
     // Ignore
   }
@@ -316,6 +349,7 @@ export async function getValidAccessToken(config: AuthPublicConfig): Promise<str
 export async function signOutGoTrue(config: AuthPublicConfig): Promise<void> {
   const current = loadStoredAuth();
   saveStoredAuth(null);
+  clearGuestSessions();
   const base = resolveAuthBase(config);
   if (current && config.enabled && base) {
     await fetch(`${base}/logout`, {
@@ -326,51 +360,64 @@ export async function signOutGoTrue(config: AuthPublicConfig): Promise<void> {
 }
 
 // ============================================================================
-// Research Sessions (Local guest storage + GoTrue-synced account storage)
+// Research Sessions (Ephemeral tab-scoped guest storage vs. synced account storage)
+// Signed-in account sessions are NEVER written to browser storage, and signed-out
+// guests NEVER inherit earlier sessions across visits or after sign-out.
 // ============================================================================
 
-export function loadLocalSessions(): SavedResearchSession[] {
+function loadGuestSessions(): SavedResearchSession[] {
+  purgeLegacyLocalSessions();
   try {
-    const parsed = JSON.parse(localStorage.getItem(LOCAL_SESSIONS_KEY) ?? '[]') as SavedResearchSession[];
+    const parsed = JSON.parse(sessionStorage.getItem(GUEST_SESSIONS_KEY) ?? '[]') as SavedResearchSession[];
     return Array.isArray(parsed) ? parsed : [];
   } catch {
     return [];
   }
 }
 
-export function saveLocalSession(session: SavedResearchSession) {
+function saveGuestSession(session: SavedResearchSession) {
+  purgeLegacyLocalSessions();
   try {
-    const list = loadLocalSessions().filter(s => s.sessionId !== session.sessionId);
+    const list = loadGuestSessions().filter(s => s.sessionId !== session.sessionId);
     list.unshift(session);
-    localStorage.setItem(LOCAL_SESSIONS_KEY, JSON.stringify(list.slice(0, 30)));
+    sessionStorage.setItem(GUEST_SESSIONS_KEY, JSON.stringify(list.slice(0, 20)));
   } catch {
     // Ignore quota errors
   }
 }
 
-export function deleteLocalSession(sessionId: string) {
+function deleteGuestSession(sessionId: string) {
+  purgeLegacyLocalSessions();
   try {
-    const list = loadLocalSessions().filter(s => s.sessionId !== sessionId);
-    localStorage.setItem(LOCAL_SESSIONS_KEY, JSON.stringify(list));
+    const list = loadGuestSessions().filter(s => s.sessionId !== sessionId);
+    sessionStorage.setItem(GUEST_SESSIONS_KEY, JSON.stringify(list));
   } catch {
     // Ignore
   }
 }
 
 export async function listUserSessions(config: AuthPublicConfig): Promise<SavedSessionSummary[]> {
-  const token = await getValidAccessToken(config);
-  if (token) {
+  purgeLegacyLocalSessions();
+  const stored = loadStoredAuth();
+  if (stored) {
+    const token = await getValidAccessToken(config);
+    if (!token) return [];
     try {
       const res = await fetch('/api/sessions', { headers: { Authorization: `Bearer ${token}` } });
+      if (res.status === 401) {
+        saveStoredAuth(null);
+        return [];
+      }
       if (res.ok) {
         const body = (await res.json()) as { sessions?: SavedSessionSummary[] };
         if (Array.isArray(body.sessions)) return body.sessions;
       }
     } catch {
-      // Fallback to local
+      // Never fall back to guest/local sessions for a signed-in user
     }
+    return [];
   }
-  return loadLocalSessions().map(s => ({
+  return loadGuestSessions().map(s => ({
     sessionId: s.sessionId,
     topicId: s.topicId,
     title: s.title,
@@ -382,37 +429,57 @@ export async function listUserSessions(config: AuthPublicConfig): Promise<SavedS
 }
 
 export async function loadUserSession(config: AuthPublicConfig, sessionId: string): Promise<SavedResearchSession | null> {
-  const token = await getValidAccessToken(config);
-  if (token) {
+  purgeLegacyLocalSessions();
+  const stored = loadStoredAuth();
+  if (stored) {
+    const token = await getValidAccessToken(config);
+    if (!token) return null;
     try {
       const res = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}`, {
         headers: { Authorization: `Bearer ${token}` },
       });
+      if (res.status === 401) {
+        saveStoredAuth(null);
+        return null;
+      }
       if (res.ok) return (await res.json()) as SavedResearchSession;
     } catch {
-      // Fallback to local
+      // Never fall back to guest/local sessions for a signed-in user
     }
+    return null;
   }
-  return loadLocalSessions().find(s => s.sessionId === sessionId) ?? null;
+  return loadGuestSessions().find(s => s.sessionId === sessionId) ?? null;
 }
 
 export async function persistUserSession(config: AuthPublicConfig, session: SavedResearchSession): Promise<void> {
-  saveLocalSession(session);
-  const token = await getValidAccessToken(config);
-  if (!token) return;
-  await fetch(`/api/sessions/${encodeURIComponent(session.sessionId)}`, {
-    method: 'PUT',
-    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-    body: JSON.stringify(session),
-  }).catch(() => {});
+  purgeLegacyLocalSessions();
+  const stored = loadStoredAuth();
+  if (stored) {
+    const token = await getValidAccessToken(config);
+    if (!token) return;
+    const res = await fetch(`/api/sessions/${encodeURIComponent(session.sessionId)}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify(session),
+    }).catch(() => null);
+    if (res?.status === 401) saveStoredAuth(null);
+    return;
+  }
+  saveGuestSession(session);
 }
 
 export async function removeUserSession(config: AuthPublicConfig, sessionId: string): Promise<void> {
-  deleteLocalSession(sessionId);
-  const token = await getValidAccessToken(config);
-  if (!token) return;
-  await fetch(`/api/sessions/${encodeURIComponent(sessionId)}`, {
-    method: 'DELETE',
-    headers: { Authorization: `Bearer ${token}` },
-  }).catch(() => {});
+  purgeLegacyLocalSessions();
+  const stored = loadStoredAuth();
+  if (stored) {
+    const token = await getValidAccessToken(config);
+    if (!token) return;
+    const res = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${token}` },
+    }).catch(() => null);
+    if (res?.status === 401) saveStoredAuth(null);
+    return;
+  }
+  deleteGuestSession(sessionId);
 }

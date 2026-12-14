@@ -247,7 +247,7 @@ export function createApp(options: { service?: PaperService; semanticService?: S
     const body = await benchmarks.inPaper({ ...response, meta: { ...response.meta, provider: selected } }, signal);
     if (!res.writableEnded && !res.destroyed) res.json(body);
   }));
-  app.use('/api/research', createResearchRouter(research, { paperService: service, verifier: gotrue, quota: quotaStore }));
+  app.use('/api/research', createResearchRouter(research, { paperService: service, verifier: gotrue, quota: quotaStore, sessionStore }));
   app.use('/api', createSessionRouter(gotrue, sessionStore, quotaStore));
   app.use('/api', (_req, res) => { res.status(404).json({ error: 'API route not found' }); res.locals.release(); });
   const dist = options.distPath ?? fileURLToPath(new URL('../dist/', import.meta.url));

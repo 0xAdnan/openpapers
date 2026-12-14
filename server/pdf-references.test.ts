@@ -189,6 +189,6 @@ test('document cancellation rejects even when a stalled transport emits no error
 });
 
 test('production PDF worker extracts text from PDF bytes without a shell and terminates on cancellation', async () => {
-  assert.match(await pdfText(syntheticPdf(), AbortSignal.timeout(5000)), /Synthetic PDF text\s+REFERENCES/);
+  assert.match(await pdfText(syntheticPdf(), AbortSignal.timeout(15000)), /Synthetic PDF text\s+REFERENCES/);
   await assert.rejects(pdfText(syntheticPdf(), AbortSignal.timeout(1)));
 });

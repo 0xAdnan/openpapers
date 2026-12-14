@@ -10,7 +10,7 @@ import {
 import { z } from 'zod';
 import { ApiError } from '../service.ts';
 import type { PaperService } from '../service.ts';
-import type { DailyQuotaStore, GoTrueVerifier } from '../auth-sessions.ts';
+import type { DailyQuotaStore, GoTrueVerifier, ResearchSessionStore } from '../auth-sessions.ts';
 import { randomBytes } from 'node:crypto';
 import { createLlmClient, LlmError, resolveAccountLlmConfig, resolveByokConfig, resolveLlmConfig, type LlmClient } from './llm.ts';
 import { CHATGPT_WEB_MODELS, ChatGPTWebAuth, RETIRED_CODEX_MODELS } from './chatgpt-web-auth.ts';
@@ -18,6 +18,7 @@ import { ResearchChatRequestSchema, runResearchChat } from './chat.ts';
 import type { ResearchService } from './service.ts';
 
 function isLoopbackRequest(req: Request): boolean {
+  if (req.get('x-forwarded-for') || req.get('forwarded')) return false;
   const ip = req.ip ?? req.socket?.remoteAddress ?? '';
   const host = (req.hostname ?? '').toLowerCase();
   const isLocalIp = ip === '127.0.0.1' || ip === '::1' || ip === '::ffff:127.0.0.1';
@@ -93,6 +94,7 @@ export function createResearchRouter(
     paperService?: PaperService;
     verifier?: GoTrueVerifier;
     quota?: DailyQuotaStore;
+    sessionStore?: ResearchSessionStore;
     chatgptWeb?: ChatGPTWebAuth;
   },
 ) {
@@ -424,8 +426,35 @@ export function createResearchRouter(
     if (!res.writableEnded) res.json(status);
   }));
 
-  router.get('/topics', wrap(async (_req, res) => {
-    const topics = await research.listTopics();
+  router.get('/topics', wrap(async (req, res) => {
+    res.set('Cache-Control', 'no-store, private');
+    res.set('Vary', 'Authorization');
+    const user = deps?.verifier ? await deps.verifier.verifyBearer(req.get('authorization')) : null;
+    if (!user || !deps?.sessionStore) {
+      if (!res.writableEnded) res.json({ topics: [] });
+      return;
+    }
+    const sessions = await deps.sessionStore.list(user.id);
+    const seen = new Set<string>();
+    const topics = [];
+    for (const session of sessions) {
+      const tid = session.topicId;
+      if (!tid || tid === 'chat-general' || seen.has(tid)) continue;
+      seen.add(tid);
+      const graph = await research.getTopic(tid).catch(() => null);
+      if (!graph) continue;
+      topics.push({
+        topicId: graph.meta.topicId,
+        topic: graph.meta.topic,
+        paperCount: graph.meta.paperCount,
+        nodeCount: graph.meta.nodeCount,
+        edgeCount: graph.meta.edgeCount,
+        communityCount: graph.meta.communityCount,
+        extractionMode: graph.meta.extractionMode,
+        updatedAt: graph.meta.updatedAt,
+      });
+      if (topics.length >= 24) break;
+    }
     if (!res.writableEnded) res.json({ topics });
   }));
 

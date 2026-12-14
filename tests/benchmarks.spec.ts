@@ -49,7 +49,7 @@ async function mockBenchmarks(page: Parameters<typeof noHorizontalOverflow>[0]) 
 test('benchmark discovery accepts a simple request, paginates, saves papers, and keeps filter URLs', async ({ page }, testInfo) => {
   await mockBenchmarks(page);
   await page.goto('/');
-  await page.getByRole('navigation', { name: 'Main navigation' }).getByRole('link', { name: 'Benchmarks' }).click();
+  await page.getByRole('navigation', { name: 'Primary' }).getByRole('link', { name: 'Benchmarks' }).click();
   await expect(page.getByRole('heading', { name: 'Benchmark papers', exact: true })).toBeVisible();
   await page.getByLabel('Benchmark', { exact: true }).fill('the benchmark is defects 4j');
   await page.getByRole('button', { name: 'Find papers', exact: true }).click();

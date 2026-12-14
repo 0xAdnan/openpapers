@@ -574,11 +574,11 @@ test('Topic GraphRAG API builds a real Graphify Leiden graph, traces paths, runs
 
   const topicId = graph.meta.topicId;
 
-  // 3. List cached topics
+  // 3. Unauthenticated /api/research/topics never leaks server-cached topics
   const listRes = await fetch(`${origin}/api/research/topics`);
   assert.equal(listRes.status, 200);
   const listed = await listRes.json();
-  assert.ok(listed.topics.some((item: { topicId: string }) => item.topicId === topicId));
+  assert.deepEqual(listed.topics, []);
 
   // 4. Reject path traversal / invalid topic IDs
   const badRes = await fetch(`${origin}/api/research/topics/..%2Fetc`);
@@ -639,4 +639,114 @@ test('Topic GraphRAG API builds a real Graphify Leiden graph, traces paths, runs
   assert.equal(fallbackAnswer.mode, 'graph-evidence');
   assert.match(fallbackAnswer.warning, /insufficient balance/i);
   assert.ok(fallbackAnswer.citations.length >= 1);
+});
+
+test('Multi-user isolation: unauthenticated visitors and other users cannot see sessions, cached topics, or proxied local auth', async t => {
+  const prevSecret = process.env.AUTH_JWT_SECRET;
+  const secret = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+  process.env.AUTH_JWT_SECRET = secret;
+  t.after(() => {
+    if (prevSecret === undefined) delete process.env.AUTH_JWT_SECRET;
+    else process.env.AUTH_JWT_SECRET = prevSecret;
+  });
+
+  const directory = await mkdtemp(join(tmpdir(), 'openpapers-isolation-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+
+  const { app, service } = createApp({ offline: true, cacheDirectory: directory });
+  await service.ready;
+  service.search = async () => ({
+    results: SAMPLE_PAPERS,
+    total: SAMPLE_PAPERS.length,
+    page: 1,
+    perPage: 20,
+    meta: { source: 'cache', fetchedAt: new Date().toISOString() },
+  });
+
+  const server = app.listen(0, '127.0.0.1');
+  await new Promise<void>(resolve => server.once('listening', resolve));
+  t.after(() => new Promise<void>(resolve => server.close(() => resolve())));
+  const address = server.address();
+  assert.ok(address && typeof address !== 'string');
+  const origin = `http://127.0.0.1:${address.port}`;
+
+  const verifier = new GoTrueVerifier({ AUTH_JWT_SECRET: secret }, { cacheDirectory: directory });
+  const tokenA = verifier.signSessionToken({ id: '11111111-1111-4111-8111-111111111111', email: 'alice@example.edu' }).accessToken;
+  const tokenB = verifier.signSessionToken({ id: '22222222-2222-4222-8222-222222222222', email: 'bob@example.edu' }).accessToken;
+
+  // Build a real topic graph so it exists in server cache
+  const buildRes = await fetch(`${origin}/api/research/topics`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ topic: 'speculative decoding', paperLimit: 4, mode: 'structural' }),
+  });
+  assert.equal(buildRes.status, 200);
+  const built = await buildRes.json();
+  const topicId: string = built.meta.topicId;
+
+  // Alice saves a session linked to that topic
+  const putA = await fetch(`${origin}/api/sessions/shared-session-id`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tokenA}` },
+    body: JSON.stringify({
+      topicId,
+      title: 'Alice private search',
+      paperCount: 4,
+      themeCount: 2,
+      answers: [],
+    }),
+  });
+  assert.equal(putA.status, 200);
+
+  // 1. Unauthenticated visitor gets 401 on /api/sessions and empty [] on /api/research/topics
+  const anonSessions = await fetch(`${origin}/api/sessions`);
+  assert.equal(anonSessions.status, 401);
+  const anonTopics = await fetch(`${origin}/api/research/topics`);
+  assert.equal(anonTopics.status, 200);
+  assert.deepEqual((await anonTopics.json()).topics, []);
+
+  // 2. Alice sees her own session and her own topic
+  const aliceSessions = await (await fetch(`${origin}/api/sessions`, { headers: { Authorization: `Bearer ${tokenA}` } })).json();
+  assert.equal(aliceSessions.sessions.length, 1);
+  assert.equal(aliceSessions.sessions[0].title, 'Alice private search');
+  const aliceTopics = await (await fetch(`${origin}/api/research/topics`, { headers: { Authorization: `Bearer ${tokenA}` } })).json();
+  assert.equal(aliceTopics.topics.length, 1);
+  assert.equal(aliceTopics.topics[0].topicId, topicId);
+
+  // 3. Bob sees ZERO of Alice's sessions or topics
+  const bobSessions = await (await fetch(`${origin}/api/sessions`, { headers: { Authorization: `Bearer ${tokenB}` } })).json();
+  assert.deepEqual(bobSessions.sessions, []);
+  const bobGetAlice = await fetch(`${origin}/api/sessions/shared-session-id`, { headers: { Authorization: `Bearer ${tokenB}` } });
+  assert.equal(bobGetAlice.status, 404);
+  const bobTopics = await (await fetch(`${origin}/api/research/topics`, { headers: { Authorization: `Bearer ${tokenB}` } })).json();
+  assert.deepEqual(bobTopics.topics, []);
+
+  // 4. Bob deleting or saving under the same sessionId cannot affect Alice
+  await fetch(`${origin}/api/sessions/shared-session-id`, {
+    method: 'DELETE',
+    headers: { Authorization: `Bearer ${tokenB}` },
+  });
+  const putB = await fetch(`${origin}/api/sessions/shared-session-id`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tokenB}` },
+    body: JSON.stringify({
+      topicId: 'chat-general',
+      title: 'Bob private search',
+      paperCount: 0,
+      themeCount: 0,
+      answers: [],
+    }),
+  });
+  assert.equal(putB.status, 200);
+
+  const aliceAfter = await (await fetch(`${origin}/api/sessions/shared-session-id`, { headers: { Authorization: `Bearer ${tokenA}` } })).json();
+  assert.equal(aliceAfter.title, 'Alice private search');
+  const bobAfter = await (await fetch(`${origin}/api/sessions/shared-session-id`, { headers: { Authorization: `Bearer ${tokenB}` } })).json();
+  assert.equal(bobAfter.title, 'Bob private search');
+
+  // 5. Proxied requests (with X-Forwarded-For) never qualify as local loopback auth
+  const proxiedAuth = await (await fetch(`${origin}/api/research/auth/status`, {
+    headers: { 'X-Forwarded-For': '203.0.113.55' },
+  })).json();
+  assert.equal(proxiedAuth.localAuthSupported, false);
 });

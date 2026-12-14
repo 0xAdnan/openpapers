@@ -1,6 +1,6 @@
 import { createHash, createHmac, createPublicKey, randomBytes, timingSafeEqual, verify, type JsonWebKey } from 'node:crypto';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import express, { type Request, type Response } from 'express';
 import pg from 'pg';
@@ -333,7 +333,7 @@ export class GoTrueVerifier {
         });
         if (!res.ok) return null;
         const user = (await res.json()) as { id?: string; email?: string };
-        if (typeof user.id !== 'string' || !user.id) return null;
+        if (typeof user.id !== 'string' || !/^[0-9a-f-]{36}$/i.test(user.id)) return null;
         return { id: user.id, email: typeof user.email === 'string' ? user.email : undefined };
       }
       return null;
@@ -348,6 +348,8 @@ export class ResearchSessionStore {
   private readonly databaseUrl?: string;
   private pool: pg.Pool | null = null;
   private pgAvailable: boolean | null = null;
+  private pgCompositePk = false;
+  private readonly fileLocks = new Map<string, Promise<unknown>>();
 
   constructor(cacheDirectory: string, databaseUrl?: string) {
     this.fileDir = resolve(join(cacheDirectory, 'user-sessions'));
@@ -368,6 +370,15 @@ export class ResearchSessionStore {
         this.pool.on('error', () => {});
       }
       await this.pool.query('SELECT 1 FROM openpapers.research_sessions LIMIT 1');
+      const pkRes = await this.pool.query(
+        `SELECT array_agg(a.attname ORDER BY u.ord) AS cols
+         FROM pg_index i
+         JOIN unnest(i.indkey) WITH ORDINALITY AS u(attnum, ord) ON true
+         JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = u.attnum
+         WHERE i.indrelid = 'openpapers.research_sessions'::regclass AND i.indisprimary`,
+      ).catch(() => null);
+      const cols = Array.isArray(pkRes?.rows?.[0]?.cols) ? (pkRes.rows[0].cols as string[]) : [];
+      this.pgCompositePk = cols.includes('user_id') && cols.includes('session_id');
       this.pgAvailable = true;
     } catch {
       this.pgAvailable = false;
@@ -377,7 +388,20 @@ export class ResearchSessionStore {
 
   private userFile(userId: string): string {
     const safe = userId.replace(/[^a-zA-Z0-9_-]/g, '');
-    return join(this.fileDir, `${safe}.json`);
+    if (safe.length < 8) throw new ApiError(400, 'Invalid user identifier.');
+    const target = resolve(join(this.fileDir, `${safe}.json`));
+    if (!target.startsWith(`${this.fileDir}/`)) throw new ApiError(400, 'Invalid user identifier.');
+    return target;
+  }
+
+  private serializeUserFile<T>(userId: string, task: () => Promise<T>): Promise<T> {
+    const prev = this.fileLocks.get(userId) ?? Promise.resolve();
+    const run = prev.then(task, task);
+    const tail = run.finally(() => {
+      if (this.fileLocks.get(userId) === tail) this.fileLocks.delete(userId);
+    });
+    this.fileLocks.set(userId, tail);
+    return run;
   }
 
   private async readFileSessions(userId: string): Promise<ResearchSessionRecord[]> {
@@ -394,8 +418,16 @@ export class ResearchSessionStore {
   }
 
   private async writeFileSessions(userId: string, sessions: ResearchSessionRecord[]): Promise<void> {
-    await mkdir(this.fileDir, { recursive: true });
-    await writeFile(this.userFile(userId), JSON.stringify(sessions.slice(0, 60), null, 2), { mode: 0o600 });
+    await mkdir(this.fileDir, { recursive: true, mode: 0o700 });
+    const target = this.userFile(userId);
+    const tmp = `${target}.${randomBytes(6).toString('hex')}.tmp`;
+    try {
+      await writeFile(tmp, JSON.stringify(sessions.slice(0, 60), null, 2), { mode: 0o600 });
+      await rename(tmp, target);
+    } catch (err) {
+      await unlink(tmp).catch(() => {});
+      throw err;
+    }
   }
 
   async list(userId: string): Promise<Array<Omit<ResearchSessionRecord, 'answers'> & { answerCount: number }>> {
@@ -459,26 +491,48 @@ export class ResearchSessionStore {
     };
 
     if (await this.canUsePg()) {
-      await this.pool!.query(
-        `INSERT INTO openpapers.research_sessions (session_id, user_id, topic_id, title, paper_count, theme_count, answers, created_at, updated_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9)
-         ON CONFLICT (session_id) DO UPDATE SET
-           title = EXCLUDED.title,
-           paper_count = EXCLUDED.paper_count,
-           theme_count = EXCLUDED.theme_count,
-           answers = EXCLUDED.answers,
-           updated_at = EXCLUDED.updated_at
-         WHERE openpapers.research_sessions.user_id = $2`,
-        [next.sessionId, userId, next.topicId, next.title, next.paperCount, next.themeCount, JSON.stringify(next.answers), next.createdAt, next.updatedAt],
-      );
+      if (this.pgCompositePk) {
+        await this.pool!.query(
+          `INSERT INTO openpapers.research_sessions (session_id, user_id, topic_id, title, paper_count, theme_count, answers, created_at, updated_at)
+           VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9)
+           ON CONFLICT (user_id, session_id) DO UPDATE SET
+             topic_id = EXCLUDED.topic_id,
+             title = EXCLUDED.title,
+             paper_count = EXCLUDED.paper_count,
+             theme_count = EXCLUDED.theme_count,
+             answers = EXCLUDED.answers,
+             updated_at = EXCLUDED.updated_at`,
+          [next.sessionId, userId, next.topicId, next.title, next.paperCount, next.themeCount, JSON.stringify(next.answers), next.createdAt, next.updatedAt],
+        );
+      } else {
+        const res = await this.pool!.query(
+          `INSERT INTO openpapers.research_sessions (session_id, user_id, topic_id, title, paper_count, theme_count, answers, created_at, updated_at)
+           VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9)
+           ON CONFLICT (session_id) DO UPDATE SET
+             topic_id = EXCLUDED.topic_id,
+             title = EXCLUDED.title,
+             paper_count = EXCLUDED.paper_count,
+             theme_count = EXCLUDED.theme_count,
+             answers = EXCLUDED.answers,
+             updated_at = EXCLUDED.updated_at
+           WHERE openpapers.research_sessions.user_id = $2
+           RETURNING session_id`,
+          [next.sessionId, userId, next.topicId, next.title, next.paperCount, next.themeCount, JSON.stringify(next.answers), next.createdAt, next.updatedAt],
+        );
+        if (!res.rows.length) {
+          throw new ApiError(409, 'Session ID belongs to another account.');
+        }
+      }
       return next;
     }
 
-    const items = await this.readFileSessions(userId);
-    const filtered = items.filter(s => s.sessionId !== next.sessionId);
-    filtered.unshift(next);
-    await this.writeFileSessions(userId, filtered);
-    return next;
+    return this.serializeUserFile(userId, async () => {
+      const items = await this.readFileSessions(userId);
+      const filtered = items.filter(s => s.sessionId !== next.sessionId);
+      filtered.unshift(next);
+      await this.writeFileSessions(userId, filtered);
+      return next;
+    });
   }
 
   async remove(userId: string, sessionId: string): Promise<void> {
@@ -489,8 +543,10 @@ export class ResearchSessionStore {
       );
       return;
     }
-    const items = await this.readFileSessions(userId);
-    await this.writeFileSessions(userId, items.filter(s => s.sessionId !== sessionId));
+    await this.serializeUserFile(userId, async () => {
+      const items = await this.readFileSessions(userId);
+      await this.writeFileSessions(userId, items.filter(s => s.sessionId !== sessionId));
+    });
   }
 }
 
@@ -883,12 +939,16 @@ export function createSessionRouter(verifier: GoTrueVerifier, store: ResearchSes
   }));
 
   router.get('/auth/me', wrap(async (req, res) => {
+    res.set('Cache-Control', 'no-store, private');
+    res.set('Vary', 'Authorization');
     const user = await verifier.verifyBearer(req.get('authorization'));
     if (!user) throw new ApiError(401, 'Not signed in.');
     if (!res.writableEnded) res.json({ user });
   }));
 
   router.get('/quota', wrap(async (req, res) => {
+    res.set('Cache-Control', 'no-store, private');
+    res.set('Vary', 'Authorization');
     const user = await verifier.verifyBearer(req.get('authorization'));
     if (!user || !quota) {
       if (!res.writableEnded) res.json({ signedIn: false, limit: quota?.perUserLimit ?? 10, used: 0, remaining: 0 });
@@ -899,6 +959,8 @@ export function createSessionRouter(verifier: GoTrueVerifier, store: ResearchSes
   }));
 
   router.get('/sessions', wrap(async (req, res) => {
+    res.set('Cache-Control', 'no-store, private');
+    res.set('Vary', 'Authorization');
     const user = await verifier.verifyBearer(req.get('authorization'));
     if (!user) throw new ApiError(401, 'Sign in to access synced research sessions.');
     const sessions = await store.list(user.id);
@@ -906,6 +968,8 @@ export function createSessionRouter(verifier: GoTrueVerifier, store: ResearchSes
   }));
 
   router.get('/sessions/:sessionId', wrap(async (req, res) => {
+    res.set('Cache-Control', 'no-store, private');
+    res.set('Vary', 'Authorization');
     const user = await verifier.verifyBearer(req.get('authorization'));
     if (!user) throw new ApiError(401, 'Sign in to access synced research sessions.');
     const sid = String(req.params.sessionId ?? '');
@@ -916,6 +980,8 @@ export function createSessionRouter(verifier: GoTrueVerifier, store: ResearchSes
   }));
 
   router.put('/sessions/:sessionId', express.json({ limit: '512kb' }), wrap(async (req, res) => {
+    res.set('Cache-Control', 'no-store, private');
+    res.set('Vary', 'Authorization');
     const user = await verifier.verifyBearer(req.get('authorization'));
     if (!user) throw new ApiError(401, 'Sign in to save research sessions.');
     const sid = String(req.params.sessionId ?? '');
@@ -926,6 +992,8 @@ export function createSessionRouter(verifier: GoTrueVerifier, store: ResearchSes
   }));
 
   router.delete('/sessions/:sessionId', wrap(async (req, res) => {
+    res.set('Cache-Control', 'no-store, private');
+    res.set('Vary', 'Authorization');
     const user = await verifier.verifyBearer(req.get('authorization'));
     if (!user) throw new ApiError(401, 'Sign in to delete research sessions.');
     const sid = String(req.params.sessionId ?? '');

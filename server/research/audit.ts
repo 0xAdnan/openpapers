@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
@@ -401,10 +401,13 @@ export async function runPaperCodeAudit(input: {
   let targetSource: (ParsedCodeSource & { verifiedBy: 'paper-pdf' | 'paper-metadata' | 'datacite-artifact' | 'user-provided' }) | null = null;
   let repoMeta: RepoSnapshotMeta | null = null;
   let auditDir = '';
+  let ephemeralAuditDir = '';
 
+  try {
   if (uploadedZip) {
     const zipHash = createHash('sha256').update(paper.id).update(uploadedZip.bytes).digest('hex').slice(0, 12);
-    auditDir = resolve(join(workspaceDir, 'audits', `zip-${zipHash}`));
+    auditDir = resolve(join(workspaceDir, 'audits', `zip-tmp-${zipHash}-${randomBytes(6).toString('hex')}`));
+    ephemeralAuditDir = auditDir;
     repoMeta = await extractUploadedZipSnapshot({
       zipBytes: uploadedZip.bytes,
       fileName: uploadedZip.fileName,
@@ -718,6 +721,13 @@ export async function runPaperCodeAudit(input: {
     auditedAt: new Date().toISOString(),
   });
 
-  await writeFile(resultCachePath, JSON.stringify(response, null, 2), 'utf8');
+  if (!ephemeralAuditDir) {
+    await writeFile(resultCachePath, JSON.stringify(response, null, 2), 'utf8');
+  }
   return response;
+  } finally {
+    if (ephemeralAuditDir) {
+      await rm(ephemeralAuditDir, { recursive: true, force: true }).catch(() => {});
+    }
+  }
 }

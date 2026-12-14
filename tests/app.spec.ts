@@ -33,18 +33,22 @@ test('concurrent saves in two tabs retain both papers', async ({ page, context }
   await other.close();
 });
 
-test('homepage offers three real example links, each opening a 40-node SVG graph', async ({ page }, testInfo) => {
+test('homepage offers real example links on explore and isolates unauthenticated sessions, each opening a 40-node SVG graph', async ({ page }, testInfo) => {
   await page.goto('/');
-  await expect(page.getByRole('heading', { level: 1 })).toHaveText('Explore academic papersin a visual graph');
-  await expect(page.locator('.example-card')).toHaveCount(3);
+  await expect(page.getByRole('heading', { level: 1 })).toHaveText('OPEN PAPERS');
+  // Unauthenticated visitors must never see leaked sessions in the left sidebar
+  await expect(page.locator('.op-home-session-row')).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Sign in to sync history' })).toBeVisible();
   await page.keyboard.press('Tab');
   await expect(page.getByRole('link', { name: 'Skip to content' })).toBeFocused();
   await page.keyboard.press('Enter');
   await expect(page).toHaveURL(/\/#main$/);
   await noHorizontalOverflow(page, testInfo, 'home');
   await screenshot(page, testInfo, 'desktop-home');
-  await expect(page.locator('.try-list a')).toHaveCount(5);
-  for (const example of featuredPreviews) {
+  await page.getByRole('navigation', { name: 'Primary' }).getByRole('button', { name: 'Explore' }).click();
+  await expect(page).toHaveURL(/\/explore$/);
+  await expect(page.locator('.research-example-tile')).toHaveCount(featuredPreviews.length);
+  for (const example of featuredPreviews.slice(0, 3)) {
     const link = page.getByRole('link').filter({ has: page.getByRole('heading', { name: `${example.title} (${example.author}, ${example.year})`, exact: true }) });
     await expect(link.locator('svg.graph-preview circle')).toHaveCount(40);
     await expect(link).toHaveAttribute('href', `/graph/${example.id}/graph`);
@@ -56,7 +60,7 @@ test('homepage offers three real example links, each opening a 40-node SVG graph
     await expect(graphPapers(page).getByRole('button')).toHaveCount(40);
     await expect(page.locator('.graph-summary')).toContainText('40 papers');
     await noHorizontalOverflow(page, testInfo, example.id);
-    await page.getByRole('link', { name: 'Open Papers home', exact: true }).click();
+    await page.goto('/explore');
   }
 });
 
@@ -314,7 +318,7 @@ test('graph exports download complete BibTeX, correctly quoted CSV and evidenced
 
 test('title and DOI searches resolve real papers, and autocomplete supports keyboard selection', async ({ page }) => {
   for (const query of ['Attention Is All You Need', '10.48550/arXiv.1706.03762']) {
-    await page.goto('/');
+    await page.goto('/search');
     const input = page.locator('main').getByRole('textbox', { name: 'Search academic papers' });
     await input.fill(query);
     await page.getByRole('button', { name: 'Build a graph', exact: true }).click();
@@ -325,7 +329,7 @@ test('title and DOI searches resolve real papers, and autocomplete supports keyb
     await expect(page).toHaveURL(new RegExp(`/graph/${EXAMPLES[0].id}/graph$`));
     await expect(nodes(page)).toHaveCount(40);
   }
-  await page.goto('/');
+  await page.goto('/search');
   const input = page.locator('main').getByRole('textbox', { name: 'Search academic papers' });
   await input.fill(EXAMPLES[0].title);
   await expect(page.locator('#main-suggestions .suggestion').first()).toContainText(EXAMPLES[0].title);
@@ -344,7 +348,7 @@ test('title and DOI searches resolve real papers, and autocomplete supports keyb
 });
 
 test('keyword search paginates distinct actual results, restores pages and has a useful empty state', async ({ page }, testInfo) => {
-  await page.goto('/');
+  await page.goto('/search');
   await page.locator('main').getByRole('textbox', { name: 'Search academic papers' }).fill('learning');
   const pending = page.waitForResponse(response => response.url().includes('/api/search?q=learning&page=1'));
   await page.getByRole('button', { name: 'Build a graph', exact: true }).click();
@@ -375,20 +379,19 @@ test('keyword search paginates distinct actual results, restores pages and has a
   await expect(page.getByRole('heading', { name: 'No matching papers', exact: true })).toBeVisible();
   await expect(page.getByRole('navigation', { name: 'Search result pages' })).toHaveCount(0);
   await page.getByRole('link', { name: 'Back to discovery' }).click();
-  await expect(page.locator('.example-card')).toHaveCount(3);
+  await expect(page).toHaveURL(/\/$/);
+  await expect(page.getByRole('heading', { level: 1 })).toHaveText('OPEN PAPERS');
 });
 
 test('OpenAlex-only configuration hides source selectors and resets legacy search URLs without S2 requests', async ({ page, diagnostics }, testInfo) => {
   const providersResponse = page.waitForResponse(response => new URL(response.url()).pathname === '/api/providers');
-  await page.goto('/');
+  await page.goto('/search');
   const config = await (await providersResponse).json();
   expect(config.defaultProvider).toBe('openalex');
   expect(config.providers.map((item: { id: string }) => item.id)).toEqual(['openalex']);
   await expect(page.locator('select')).toHaveCount(0);
   await expect(page.getByRole('combobox', { includeHidden: true })).toHaveCount(0);
-  await expect(page.locator('main .search-hint')).toContainText('Free to use. No account or subscription.');
   await expect(page.locator('.site-footer')).not.toContainText('Semantic Scholar');
-  await expect(page.locator('.section-top')).toContainText('Or start with one of our example graphs');
   await page.locator('main').getByRole('textbox', { name: 'Search academic papers' }).fill('learning');
   await page.getByRole('button', { name: 'Build a graph', exact: true }).click();
   await expect(page.locator('.paper-card')).toHaveCount(20);
@@ -442,9 +445,8 @@ test('OpenAlex-only configuration hides source selectors and resets legacy searc
   await expect(page).toHaveURL(url => url.searchParams.get('provider') === 'openalex' && !url.searchParams.has('page') && url.searchParams.get('q') === 'learning');
   await expect(page.locator('.paper-card')).toHaveCount(20);
   await expect(page.getByRole('navigation', { name: 'Search result pages' })).toContainText('Page 1');
-  await page.getByRole('link', { name: 'Back to discovery' }).click();
-  await expect(page.locator('select')).toHaveCount(0);
-  await page.locator('.example-card').first().click();
+  await page.goto('/explore');
+  await page.locator('.research-example-tile').first().click();
   await expect(nodes(page)).toHaveCount(40);
   await expect(page.locator('select')).toHaveCount(0);
   await expect(page.locator('.data-badge')).toContainText(/^OpenAlex · (Live data|Snapshot|Cached data)·/);
@@ -456,6 +458,8 @@ test('OpenAlex-only configuration hides source selectors and resets legacy searc
 test('legacy home URLs use OpenAlex autocomplete, submit and see all while unknown providers still fail', async ({ page, diagnostics }) => {
   await page.goto('/?provider=semantic-scholar');
   await expect(page).toHaveURL(url => url.pathname === '/' && url.searchParams.get('provider') === 'openalex');
+  await page.goto('/search?provider=semantic-scholar');
+  await expect(page).toHaveURL(url => url.pathname === '/search' && url.searchParams.get('provider') === 'openalex');
   await expect(page.locator('select')).toHaveCount(0);
   const input = page.locator('main').getByRole('textbox', { name: 'Search academic papers' });
   await input.fill(EXAMPLES[0].title);
@@ -469,6 +473,7 @@ test('legacy home URLs use OpenAlex autocomplete, submit and see all while unkno
   await input.press('Enter');
   await expect(page).toHaveURL(url => url.pathname === '/search' && url.searchParams.get('provider') === 'openalex');
   await expect(page.locator('.paper-card').first().getByRole('heading')).toHaveText(EXAMPLES[0].title);
+  await input.blur();
   await input.focus();
   await expect(page.locator('#main-suggestions .suggestion').first()).toContainText(EXAMPLES[0].title);
   await expect(page.locator('#main-suggestions .suggestion-status')).toHaveCount(0);
@@ -549,7 +554,7 @@ test('mixed-source saved papers preserve selections and download source-aware ci
 
 test('mobile home, navigation and keyboard search have no source dropdown or S2 requests', async ({ page, diagnostics }, testInfo) => {
   await page.setViewportSize({ width: 390, height: 844 });
-  await page.goto('/?provider=semantic-scholar');
+  await page.goto('/search?provider=semantic-scholar');
   await expect(page).toHaveURL(url => url.searchParams.get('provider') === 'openalex');
   await expect(page.locator('select')).toHaveCount(0);
   await noHorizontalOverflow(page, testInfo, 'mobile-openalex-home');
@@ -644,12 +649,14 @@ test('invalid and unavailable origin IDs show accessible errors and allow recove
     await noHorizontalOverflow(page, testInfo, `error-${status}`);
     await alert.getByRole('link', { name: 'Try an example graph' }).focus();
     await page.keyboard.press('Enter');
-    await expect(page.locator('.example-card')).toHaveCount(3);
+    await expect(page).toHaveURL(/\/$/);
+    await expect(page.getByRole('heading', { level: 1 })).toHaveText('OPEN PAPERS');
   }
   await page.goto('/this-page-does-not-exist');
   await expect(page.getByRole('heading', { name: 'Page not found' })).toBeVisible();
-  await page.getByRole('link', { name: 'Return to search' }).click();
-  await expect(page.locator('.example-card')).toHaveCount(3);
+  await page.getByRole('link', { name: 'Return to home' }).click();
+  await expect(page).toHaveURL(/\/$/);
+  await expect(page.getByRole('heading', { level: 1 })).toHaveText('OPEN PAPERS');
 });
 
 test('keyboard graph nodes select and re-origin; zoom, help and data coverage are accessible', async ({ page }) => {
@@ -712,8 +719,8 @@ test('keyboard graph nodes select and re-origin; zoom, help and data coverage ar
 for (const viewport of [{ width: 390, height: 844 }, { width: 834, height: 1112 }]) {
   test(`responsive ${viewport.width}x${viewport.height}: every panel, table, dialog and library remains accessible without document overflow`, async ({ page }, testInfo) => {
     await page.setViewportSize(viewport);
-    await page.goto('/');
-    await expect(page.locator('.example-card')).toHaveCount(3);
+    await page.goto('/explore');
+    await expect(page.locator('.research-example-tile')).toHaveCount(featuredPreviews.length);
     await noHorizontalOverflow(page, testInfo, 'home');
     await screenshot(page, testInfo, 'home');
     const graph = await openGraph(page);
@@ -779,7 +786,7 @@ for (const viewport of [{ width: 390, height: 844 }, { width: 834, height: 1112 
     await expect(page.getByRole('heading', { name: paper.title, exact: true })).toBeVisible();
     await noHorizontalOverflow(page, testInfo, 'library');
     await screenshot(page, testInfo, 'library');
-    await page.getByRole('link', { name: 'Open Papers home', exact: true }).click();
+    await page.goto('/search');
     await page.locator('main').getByRole('textbox', { name: 'Search academic papers' }).fill('learning');
     await page.getByRole('button', { name: 'Build a graph', exact: true }).click();
     await expect(page.locator('.paper-card')).toHaveCount(20);

@@ -128,6 +128,7 @@ export function loadModelPrefs(): StoredModelPrefs {
 export function saveModelPrefs(prefs: StoredModelPrefs) {
   try {
     localStorage.setItem(MODEL_PREFS_STORAGE_KEY, JSON.stringify(prefs));
+    localStorage.removeItem('open-papers-llm-byok');
   } catch {
     // Ignore storage errors
   }
