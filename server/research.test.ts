@@ -19,6 +19,8 @@ import { createSessionRouter, GoTrueVerifier, ResearchSessionStore } from './aut
 import { ChatGPTWebAuth } from './research/chatgpt-web-auth.ts';
 import { LlmError, resolveByokConfig, resolveLlmConfig, type LlmClient } from './research/llm.ts';
 import { locateEvidenceInPages, searchPages, selectBalancedPapers } from './research/corpus.ts';
+import { computeMultiSpanHighlightRects } from '../shared/pdf-highlight.ts';
+import { LocatePassageResponseSchema } from '../shared/research.ts';
 import type { Paper } from '../shared/types.ts';
 
 const SAMPLE_PAPERS: Paper[] = [
@@ -749,4 +751,106 @@ test('Multi-user isolation: unauthenticated visitors and other users cannot see 
     headers: { 'X-Forwarded-For': '203.0.113.55' },
   })).json();
   assert.equal(proxiedAuth.localAuthSupported, false);
+});
+
+test('Multi-span citation highlighting pairs table accuracy with footnotes/caveats and renders both yellow spans at once', () => {
+  // 1. Table accuracy + symbolic footnote ("* Excluding timeouts") on the same page
+  const pageWithFootnote = [
+    'Section 4: Experimental Results',
+    'Table 2 reports end-to-end benchmark accuracy across five coding suites.',
+    'Table 2: MethodX achieves 84.6%* accuracy on SWE-bench Verified compared to 61.2% for the baseline.',
+    'All models were evaluated with temperature 0.0 and single-attempt pass@1 scoring.',
+    '* Excluding 14 instances that timed out after 30 minutes on the evaluation harness.',
+  ].join('\n');
+
+  const located = locateEvidenceInPages(
+    [
+      { page: 1, text: 'Introduction to automated software engineering benchmarks.' },
+      { page: 5, text: pageWithFootnote },
+    ],
+    'Table 2 MethodX 84.6% accuracy SWE-bench Verified',
+    [5],
+  );
+
+  assert.equal(located[0].page, 5);
+  assert.ok(located[0].spans.length >= 2, `Expected at least 2 spans, got ${located[0].spans.length}`);
+  assert.equal(located[0].spans[0].role, 'primary');
+  assert.match(located[0].spans[0].quote, /84\.6%/);
+  const footSpan = located[0].spans.find(s => s.role === 'footnote');
+  assert.ok(footSpan, 'Expected paired footnote span');
+  assert.match(footSpan!.quote, /Excluding 14 instances that timed out/i);
+
+  // Verify response validates cleanly against shared LocatePassageResponseSchema
+  const validated = LocatePassageResponseSchema.safeParse({
+    ok: true,
+    paperId: 'W1001',
+    title: 'MethodX',
+    totalPages: 10,
+    page: located[0].page,
+    quote: located[0].quote,
+    terms: located[0].terms,
+    matches: located,
+    pdfApiUrl: '/api/research/topics/test/papers/W1001/pdf',
+    externalPdfUrl: 'https://arxiv.org/pdf/2401.00001',
+  });
+  assert.equal(validated.success, true);
+
+  // Verify PDF highlight geometry produces TWO separate yellow regions (table at y=320 and footnote at y=710)
+  const pdfItems = [
+    { str: 'Section 4: Experimental Results', transform: [12, 0, 0, 12, 60, 120], width: 220, height: 12 },
+    { str: 'Table 2: MethodX achieves 84.6%* accuracy on SWE-bench Verified', transform: [11, 0, 0, 11, 60, 320], width: 340, height: 11 },
+    { str: 'compared to 61.2% for the baseline.', transform: [11, 0, 0, 11, 60, 338], width: 210, height: 11 },
+    { str: 'All models were evaluated with temperature 0.0.', transform: [11, 0, 0, 11, 60, 480], width: 260, height: 11 },
+    { str: '* Excluding 14 instances that timed out after 30 minutes', transform: [9, 0, 0, 9, 60, 710], width: 310, height: 9 },
+    { str: 'on the evaluation harness.', transform: [9, 0, 0, 9, 60, 724], width: 150, height: 9 },
+  ];
+  const rects = computeMultiSpanHighlightRects(
+    pdfItems,
+    { scale: 1, transformItem: t => t },
+    located[0].spans,
+  );
+  const primaryRects = rects.filter(r => r.role === 'primary');
+  const footnoteRects = rects.filter(r => r.role === 'footnote');
+  assert.ok(primaryRects.length >= 1, 'Expected primary highlight rect');
+  assert.ok(footnoteRects.length >= 1, 'Expected footnote highlight rect');
+  assert.ok(Math.abs(footnoteRects[0].y - primaryRects[0].y) > 250, 'Primary and footnote highlights should sit at distinct positions on the page');
+
+  // 2. Non-symbolic same-page caveat sentence (e.g. "omitting syntax failures")
+  const caveatLocated = locateEvidenceInPages(
+    [{
+      page: 3,
+      text: [
+        'HumanEval pass@1 reaches 79.3% with our speculative verifier.',
+        'Latency drops by 2.1x on 70B checkpoints.',
+        'HumanEval accuracy numbers are reported on the compilable subset only, omitting syntax failures.',
+      ].join('\n\n'),
+    }],
+    'HumanEval pass@1 reaches 79.3% speculative verifier',
+  );
+  assert.ok(caveatLocated[0].spans.some(s => s.role === 'caveat' && /omitting syntax failures/i.test(s.quote)));
+
+  // 3. Dual-clause query highlights two separate matching regions on the same page
+  const dualLocated = locateEvidenceInPages(
+    [{
+      page: 2,
+      text: [
+        'Our modified rejection sampling algorithm provably preserves the exact target distribution.',
+        'Unrelated background discussion about hardware interconnect topologies and rack switches.',
+        'On HumanEval benchmarks, parallel tree verification reaches a 2.5x wallclock speedup.',
+      ].join('\n\n'),
+    }],
+    'modified rejection sampling preserves distribution HumanEval parallel tree verification 2.5x wallclock speedup',
+  );
+  assert.ok(dualLocated[0].spans.length >= 2, 'Expected both primary and secondary spans for dual-clause query');
+
+  // 4. Plain prose page with no footnotes or caveats returns only the single primary span
+  const plainLocated = locateEvidenceInPages(
+    [{
+      page: 1,
+      text: 'Speculative decoding uses a small draft model to propose candidate tokens. The target model verifies all drafted tokens in a single parallel forward pass.',
+    }],
+    'draft model candidate tokens parallel forward pass',
+  );
+  assert.equal(plainLocated[0].spans.length, 1);
+  assert.equal(plainLocated[0].spans[0].role, 'primary');
 });

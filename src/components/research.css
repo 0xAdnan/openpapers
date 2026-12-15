@@ -3625,6 +3625,56 @@ button.op-tool-row:hover {
   font-style: italic;
 }
 
+.pdf-match-jumps {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-left: 8px;
+}
+
+.pdf-jump-pill {
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid #e6ce72;
+  background: #fef5c4;
+  color: #5a460f;
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.pdf-jump-pill:hover {
+  background: #fdeaa1;
+}
+
+.pdf-jump-pill.is-qualifier {
+  border-color: #e2b857;
+  background: #fde8a6;
+  color: #6b4308;
+}
+
+.pdf-match-qualifier {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: #5c3f0b;
+}
+
+.pdf-match-qualifier-tag {
+  flex-shrink: 0;
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: #fde68a;
+  color: #6b4308;
+  font-size: 10.5px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+
 .pdf-modal-body {
   flex: 1;
   overflow: auto;
@@ -3679,6 +3729,11 @@ button.op-tool-row:hover {
   border-bottom: 2px solid rgba(217, 165, 16, 0.72);
   border-radius: 4px;
   mix-blend-mode: multiply;
+}
+
+.pdf-highlight-mark--qualifier {
+  background: rgba(255, 206, 56, 0.62);
+  border-bottom: 2px solid rgba(217, 119, 6, 0.85);
 }
 
 .pdf-rendering-pill {

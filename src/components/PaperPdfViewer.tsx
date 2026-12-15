@@ -1,147 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { ChevronLeft, ChevronRight, ExternalLink, Minus, Plus, X } from 'lucide-react';
 import { GlobalWorkerOptions, Util, getDocument, type PDFDocumentProxy } from 'pdfjs-dist';
-import type { LocatePassageResponse } from '../../shared/research.ts';
+import type { LocatePassageResponse, LocatePassageSpan } from '../../shared/research.ts';
+import { computeMultiSpanHighlightRects, type HighlightRect } from '../../shared/pdf-highlight.ts';
 
 GlobalWorkerOptions.workerSrc = new URL('pdfjs-dist/build/pdf.worker.min.mjs', import.meta.url).toString();
-
-interface HighlightRect {
-  x: number;
-  y: number;
-  w: number;
-  h: number;
-}
-
-interface PdfTextItemLike {
-  str: string;
-  transform: number[];
-  width: number;
-  height: number;
-}
-
-const MATCH_STOPWORDS = new Set([
-  'the', 'and', 'for', 'that', 'with', 'this', 'from', 'are', 'was', 'were',
-  'have', 'has', 'had', 'not', 'but', 'our', 'can', 'into', 'also', 'their',
-  'these', 'those', 'which', 'where', 'when', 'than', 'then', 'such', 'using',
-]);
-
-function tokenize(text: string): string[] {
-  return text
-    .toLowerCase()
-    .replace(/(\p{L})-\s+(?=\p{L})/gu, '$1')
-    .split(/[^a-z0-9]+/)
-    .filter(t => t.length >= 3 && !MATCH_STOPWORDS.has(t));
-}
-
-function mergeLineRects(rects: HighlightRect[]): HighlightRect[] {
-  if (!rects.length) return [];
-  const sorted = [...rects].sort((a, b) => Math.round(a.y / 6) - Math.round(b.y / 6) || a.x - b.x);
-  const merged: HighlightRect[] = [];
-  for (const r of sorted) {
-    const prev = merged.at(-1);
-    if (
-      prev &&
-      Math.abs(prev.y - r.y) <= Math.max(prev.h, r.h) * 0.55 &&
-      r.x <= prev.x + prev.w + 14 &&
-      r.x >= prev.x - 6
-    ) {
-      const right = Math.max(prev.x + prev.w, r.x + r.w);
-      const bottom = Math.max(prev.y + prev.h, r.y + r.h);
-      prev.x = Math.min(prev.x, r.x);
-      prev.y = Math.min(prev.y, r.y);
-      prev.w = right - prev.x;
-      prev.h = bottom - prev.y;
-    } else {
-      merged.push({ ...r });
-    }
-  }
-  return merged;
-}
-
-function computeHighlightRects(
-  rawItems: unknown[],
-  viewport: { transform: number[]; scale: number },
-  quote: string,
-  terms: string[],
-): HighlightRect[] {
-  const items = rawItems.filter(
-    (item): item is PdfTextItemLike =>
-      Boolean(item && typeof item === 'object' && 'str' in item && typeof (item as PdfTextItemLike).str === 'string' && (item as PdfTextItemLike).str.trim().length > 0 && Array.isArray((item as PdfTextItemLike).transform)),
-  );
-  if (!items.length) return [];
-
-  const quoteTokens = new Set(tokenize(quote));
-  const termTokens = new Set(terms.map(t => t.toLowerCase()).filter(t => t.length >= 3));
-  const targetTokens = quoteTokens.size >= 3 ? quoteTokens : termTokens;
-  if (!targetTokens.size) return [];
-
-  const itemTokens = items.map(it => tokenize(it.str));
-
-  // Find the highest-density contiguous passage window matching the quote
-  let bestStart = -1;
-  let bestEnd = -1;
-  let bestScore = 0;
-
-  if (quoteTokens.size >= 3) {
-    const maxSpan = Math.min(items.length, 32);
-    for (let start = 0; start < items.length; start++) {
-      if (!itemTokens[start].some(t => quoteTokens.has(t))) continue;
-      const seen = new Set<string>();
-      let hits = 0;
-      let totalWords = 0;
-      let lastHitIdx = start;
-      for (let end = start; end < Math.min(items.length, start + maxSpan); end++) {
-        const toks = itemTokens[end];
-        totalWords += Math.max(1, toks.length);
-        let itemMatched = false;
-        for (const t of toks) {
-          if (quoteTokens.has(t)) {
-            seen.add(t);
-            hits++;
-            itemMatched = true;
-          }
-        }
-        if (itemMatched) lastHitIdx = end;
-        if (seen.size >= 3) {
-          const coverage = seen.size / Math.min(quoteTokens.size, 22);
-          const density = hits / Math.max(1, totalWords);
-          const score = seen.size * 2.2 + coverage * 12 + density * 6;
-          if (score > bestScore) {
-            bestScore = score;
-            bestStart = start;
-            bestEnd = lastHitIdx;
-          }
-        }
-      }
-    }
-  }
-
-  const chosenIndices: number[] = [];
-  if (bestStart >= 0 && bestEnd >= bestStart && bestScore >= 7) {
-    for (let i = bestStart; i <= bestEnd; i++) chosenIndices.push(i);
-  } else {
-    // Fallback: highlight items containing the key query terms
-    for (let i = 0; i < items.length; i++) {
-      if (itemTokens[i].some(t => targetTokens.has(t))) chosenIndices.push(i);
-    }
-  }
-
-  const rects: HighlightRect[] = [];
-  for (const idx of chosenIndices) {
-    const item = items[idx];
-    const tx = Util.transform(viewport.transform, item.transform);
-    const fontHeight = Math.hypot(tx[2], tx[3]) || (item.height * viewport.scale) || 11;
-    const w = Math.max(6, item.width * viewport.scale);
-    const h = Math.max(10, fontHeight * 1.18);
-    rects.push({
-      x: tx[4] - 2,
-      y: tx[5] - fontHeight * 0.9,
-      w: w + 4,
-      h,
-    });
-  }
-  return mergeLineRects(rects);
-}
 
 export interface PaperPdfViewerProps {
   loading: boolean;
@@ -162,7 +25,7 @@ export default function PaperPdfViewer({
 }: PaperPdfViewerProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
-  const firstHighlightRef = useRef<HTMLDivElement>(null);
+  const spanRefs = useRef<Record<number, HTMLDivElement | null>>({});
   const pdfDocRef = useRef<PDFDocumentProxy | null>(null);
 
   const [pdfReady, setPdfReady] = useState(false);
@@ -178,6 +41,20 @@ export default function PaperPdfViewer({
     if (!data) return null;
     return data.matches.find(m => m.page === pageNumber) ?? (pageNumber === data.page ? { page: data.page, quote: data.quote, terms: data.terms, score: 1 } : null);
   }, [data, pageNumber]);
+
+  const activeSpans = useMemo<LocatePassageSpan[]>(() => {
+    if (!activeMatch) return [];
+    if (activeMatch.spans?.length) return activeMatch.spans;
+    if (activeMatch.quote || activeMatch.terms.length) {
+      return [{ role: 'primary', label: 'Evidence', quote: activeMatch.quote, terms: activeMatch.terms }];
+    }
+    return [];
+  }, [activeMatch]);
+
+  const highlightedSpanIndices = useMemo(
+    () => [...new Set(highlights.map(h => h.spanIndex))].sort((a, b) => a - b),
+    [highlights],
+  );
 
   // Close on Escape
   useEffect(() => {
@@ -244,6 +121,7 @@ export default function PaperPdfViewer({
 
     setRendering(true);
     setHighlights([]);
+    spanRefs.current = {};
 
     doc.getPage(pageNumber).then(async page => {
       if (cancelled) return;
@@ -264,14 +142,18 @@ export default function PaperPdfViewer({
       await renderTask.promise;
       if (cancelled) return;
 
-      if (activeMatch && (activeMatch.quote || activeMatch.terms.length)) {
+      if (activeSpans.length) {
         const textContent = await page.getTextContent();
         if (cancelled) return;
-        const rects = computeHighlightRects(textContent.items, viewport, activeMatch.quote, activeMatch.terms);
+        const rects = computeMultiSpanHighlightRects(
+          textContent.items,
+          { scale: viewport.scale, transformItem: itemTransform => Util.transform(viewport.transform, itemTransform) },
+          activeSpans,
+        );
         setHighlights(rects);
         if (rects.length) {
           setTimeout(() => {
-            firstHighlightRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+            spanRefs.current[0]?.scrollIntoView({ behavior: 'smooth', block: 'center' });
           }, 50);
         }
       }
@@ -284,7 +166,7 @@ export default function PaperPdfViewer({
       cancelled = true;
       try { renderTask?.cancel(); } catch { /* ignore */ }
     };
-  }, [pdfReady, pageNumber, scale, activeMatch]);
+  }, [pdfReady, pageNumber, scale, activeSpans]);
 
   const effectiveExternal = data?.externalPdfUrl ?? externalUrl;
 
@@ -377,15 +259,34 @@ export default function PaperPdfViewer({
                   p. {m.page}
                 </button>
               ))}
-              {highlights.length > 0 && (
+              {highlightedSpanIndices.length === 1 && (
                 <button
                   type="button"
                   className="text-button"
                   style={{ fontSize: '11.5px', marginLeft: '6px' }}
-                  onClick={() => firstHighlightRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' })}
+                  onClick={() => spanRefs.current[highlightedSpanIndices[0]]?.scrollIntoView({ behavior: 'smooth', block: 'center' })}
                 >
                   Jump to highlight
                 </button>
+              )}
+              {highlightedSpanIndices.length > 1 && (
+                <span className="pdf-match-jumps">
+                  <span>Highlighted on page:</span>
+                  {highlightedSpanIndices.map(spanIdx => {
+                    const sp = activeSpans[spanIdx];
+                    const label = sp?.label || (sp?.role === 'footnote' ? 'Footnote' : sp?.role === 'caveat' ? 'Caveat' : spanIdx === 0 ? 'Evidence' : `Match ${spanIdx + 1}`);
+                    return (
+                      <button
+                        key={spanIdx}
+                        type="button"
+                        className={`pdf-jump-pill${sp?.role === 'footnote' || sp?.role === 'caveat' ? ' is-qualifier' : ''}`}
+                        onClick={() => spanRefs.current[spanIdx]?.scrollIntoView({ behavior: 'smooth', block: 'center' })}
+                      >
+                        {label}
+                      </button>
+                    );
+                  })}
+                </span>
               )}
             </div>
             {activeMatch?.quote && (
@@ -393,6 +294,14 @@ export default function PaperPdfViewer({
                 “{activeMatch.quote.slice(0, 220)}{activeMatch.quote.length > 220 ? '…' : ''}”
               </div>
             )}
+            {activeSpans.slice(1).map((sp, i) => (
+              <div key={i} className="pdf-match-qualifier" title={sp.quote}>
+                <span className="pdf-match-qualifier-tag">
+                  {sp.label || (sp.role === 'footnote' ? 'Footnote' : sp.role === 'caveat' ? 'Caveat' : 'Related')}
+                </span>
+                <span>“{sp.quote.slice(0, 200)}{sp.quote.length > 200 ? '…' : ''}”</span>
+              </div>
+            ))}
           </div>
         )}
 
@@ -420,19 +329,28 @@ export default function PaperPdfViewer({
             >
               <canvas ref={canvasRef} className="pdf-page-canvas" />
               <div className="pdf-highlight-layer" aria-hidden="true">
-                {highlights.map((rect, idx) => (
-                  <div
-                    key={idx}
-                    ref={idx === 0 ? firstHighlightRef : undefined}
-                    className="pdf-highlight-mark"
-                    style={{
-                      left: `${rect.x}px`,
-                      top: `${rect.y}px`,
-                      width: `${rect.w}px`,
-                      height: `${rect.h}px`,
-                    }}
-                  />
-                ))}
+                {(() => {
+                  const seenSpans = new Set<number>();
+                  return highlights.map((rect, idx) => {
+                    const isFirstForSpan = !seenSpans.has(rect.spanIndex);
+                    if (isFirstForSpan) seenSpans.add(rect.spanIndex);
+                    const isQualifier = rect.role === 'footnote' || rect.role === 'caveat';
+                    return (
+                      <div
+                        key={idx}
+                        ref={isFirstForSpan ? el => { spanRefs.current[rect.spanIndex] = el; } : undefined}
+                        className={`pdf-highlight-mark${isQualifier ? ' pdf-highlight-mark--qualifier' : ''}`}
+                        data-span-role={rect.role}
+                        style={{
+                          left: `${rect.x}px`,
+                          top: `${rect.y}px`,
+                          width: `${rect.w}px`,
+                          height: `${rect.h}px`,
+                        }}
+                      />
+                    );
+                  });
+                })()}
               </div>
               {rendering && <div className="pdf-rendering-pill">Rendering page {pageNumber}...</div>}
             </div>

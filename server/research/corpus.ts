@@ -3,7 +3,7 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { Paper } from '../../shared/types.ts';
 import type { ProviderId } from '../../shared/providers.ts';
-import type { ResearchPaper } from '../../shared/research.ts';
+import type { LocatePassageSpan, ResearchPaper } from '../../shared/research.ts';
 import { discoverBenchmarks } from '../../shared/benchmark-discovery.ts';
 import { normalizeText } from '../../shared/fuzzy.ts';
 import { downloadPdf, pdfUrl } from '../pdf-download.ts';
@@ -263,11 +263,263 @@ const LOCATE_STOPWORDS = new Set([
   'where', 'which', 'while', 'will', 'with', 'within', 'without', 'work', 'works', 'would',
 ]);
 
+const CAVEAT_RE = /\b(?:exclud(?:e|ed|es|ing)|omit(?:ted|ting|s)?|timeout(?:s)?|timed\s+out|except(?:ing)?|only\s+(?:on|for|when|in)|subset|failed|filter(?:ed|ing)|truncat(?:ed|ing)|discard(?:ed|ing)|ignor(?:e|ed|ing)|not\s+included|skip(?:ped|ping)|dropped|capped|limit(?:ed)?\s+to|caveat|without\s+(?:timeout|failed|error|outlier|empty|invalid|truncated))\b/i;
+
+const SUPERSCRIPT_MAP: Record<string, string> = {
+  '¹': '1', '²': '2', '³': '3', '⁴': '4', '⁵': '5', '⁶': '6', '⁷': '7', '⁸': '8', '⁹': '9',
+};
+
+function extractMeaningfulTerms(text: string, limit = 16): string[] {
+  const raw = normalizeText(text)
+    .split(/[^a-z0-9]+/)
+    .filter(t => t.length >= 3 && !LOCATE_STOPWORDS.has(t));
+  return [...new Set(raw)].slice(0, limit);
+}
+
+function isDistinctSpan(candidate: string, existing: string[]): boolean {
+  const normCand = normalizeText(candidate).replace(/[^a-z0-9]+/g, ' ').trim();
+  if (normCand.length < 12) return false;
+  const candToks = new Set(normCand.split(' ').filter(t => t.length >= 3));
+  for (const prev of existing) {
+    const normPrev = normalizeText(prev).replace(/[^a-z0-9]+/g, ' ').trim();
+    if (!normPrev) continue;
+    if (normPrev.includes(normCand) || normCand.includes(normPrev)) return false;
+    const prevToks = new Set(normPrev.split(' ').filter(t => t.length >= 3));
+    if (!candToks.size || !prevToks.size) continue;
+    let overlap = 0;
+    for (const t of candToks) if (prevToks.has(t)) overlap++;
+    const minLen = Math.min(candToks.size, prevToks.size);
+    if (minLen > 0 && overlap / minLen >= 0.65) return false;
+  }
+  return true;
+}
+
+function extractInlineFootnoteMarkers(text: string): Set<string> {
+  const markers = new Set<string>();
+  for (const sym of ['*', '†', '‡', '§', '¶']) {
+    if (text.includes(sym)) markers.add(sym);
+  }
+  for (const [sup, digit] of Object.entries(SUPERSCRIPT_MAP)) {
+    if (text.includes(sup)) markers.add(digit);
+  }
+  for (const m of text.matchAll(/(?:\d(?:\.\d+)?%?|Table\s+\d+|[A-Za-z]{3,})\s*\(([a-z*†‡1-9])\)/g)) {
+    markers.add(m[1].toLowerCase());
+  }
+  return markers;
+}
+
+function splitPageUnits(pageText: string): string[] {
+  const dehyphenated = pageText.replace(/(\p{L})-\s*\n\s*(?=\p{L})/gu, '$1');
+  const rawBlocks = dehyphenated
+    .split(/\n{2,}/)
+    .map(b => b.trim())
+    .filter(Boolean);
+
+  const units: string[] = [];
+  for (const block of rawBlocks) {
+    // Separate explicit footnote / table-note lines so they never get glued onto a table or paragraph
+    const lines = block.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+    const proseLines: string[] = [];
+    const flushProse = () => {
+      if (!proseLines.length) return;
+      const joined = proseLines.join(' ').replace(/\s+/g, ' ').trim();
+      proseLines.length = 0;
+      const sentences = joined
+        .split(/(?<=[.!?])\s+(?=[A-Z0-9(\[*†‡])/)
+        .map(s => s.trim())
+        .filter(s => s.length >= 16);
+      if (sentences.length) units.push(...sentences);
+      else if (joined.length >= 16) units.push(joined);
+    };
+
+    for (const line of lines) {
+      const isFootnoteStart =
+        /^[*†‡§¶]{1,2}\s*\S/.test(line) ||
+        /^(?:Note|Notes|Footnote\s*\d*|Table\s+\d+\s+note)\s*[:.]/i.test(line) ||
+        /^[¹²³⁴⁵⁶⁷⁸⁹]\s*\S/.test(line);
+      if (isFootnoteStart) {
+        flushProse();
+        units.push(line);
+      } else {
+        proseLines.push(line);
+      }
+    }
+    flushProse();
+  }
+
+  return units.length ? units : [pageText.replace(/\s+/g, ' ').trim()];
+}
+
+function findSupportingPageSpans(input: {
+  pageText: string;
+  units: string[];
+  primaryQuote: string;
+  primaryTerms: string[];
+  queryTokens: string[];
+  weight: (tok: string) => number;
+}): LocatePassageSpan[] {
+  const { pageText, units, primaryQuote, primaryTerms, queryTokens, weight } = input;
+  const supporting: LocatePassageSpan[] = [];
+  const existingQuotes = [primaryQuote];
+  const primaryMarkers = extractInlineFootnoteMarkers(primaryQuote);
+  const primaryContentTokens = new Set([
+    ...extractMeaningfulTerms(primaryQuote, 24),
+    ...primaryTerms,
+    ...queryTokens,
+  ]);
+  const primaryLooksTabular = /\b(?:table|tab\.|accuracy|pass@|f1|bleu|rouge|speedup|latency|score|exact\s+match)\b|\d+(?:\.\d+)?%/i.test(primaryQuote);
+
+  // 1. Footnote & table-note detector (preserves line layout so footnotes at bottom of page / under tables are caught)
+  const rawLines = pageText
+    .replace(/(\p{L})-\s*\n\s*(?=\p{L})/gu, '$1')
+    .split(/\r?\n/)
+    .map(l => l.trim())
+    .filter(Boolean);
+
+  let bestFootnote: { quote: string; score: number } | null = null;
+  for (let i = 0; i < rawLines.length; i++) {
+    const line = rawLines[i];
+    const isBottomHalf = i >= Math.floor(rawLines.length * 0.45);
+    let marker: string | null = null;
+    let isExplicitNote = false;
+
+    const symMatch = /^([*†‡§¶]{1,2})\s*(.{8,})$/.exec(line);
+    const noteMatch = /^(?:Note|Notes|Footnote\s*\d*|Table\s+\d+\s+note)\s*[:.]\s*(.{8,})$/i.exec(line);
+    const supMatch = /^([¹²³⁴⁵⁶⁷⁸⁹])\s*(.{8,})$/.exec(line);
+    const numMatch = isBottomHalf ? /^(\d{1,2}|\([a-z*†‡1-9]\)|[a-z]\))\s+([A-Z].{10,})$/.exec(line) : null;
+
+    if (symMatch) {
+      marker = symMatch[1][0];
+    } else if (noteMatch) {
+      isExplicitNote = true;
+    } else if (supMatch) {
+      marker = SUPERSCRIPT_MAP[supMatch[1]] ?? supMatch[1];
+    } else if (numMatch) {
+      marker = numMatch[1].replace(/[()]/g, '').toLowerCase();
+    } else {
+      continue;
+    }
+
+    // Merge wrapped continuation line if the footnote spans multiple lines
+    let fullFootnote = line;
+    if (i + 1 < rawLines.length && fullFootnote.length < 220) {
+      const next = rawLines[i + 1];
+      const nextStartsBlock =
+        /^([*†‡§¶¹²³⁴⁵⁶⁷⁸⁹]|\d{1,2}\s+[A-Z]|Table\s+\d|Figure\s+\d|Note\s*[:.]|Section\s+\d)/i.test(next);
+      if (!nextStartsBlock && next.length >= 10 && !/[.!?]$/.test(fullFootnote)) {
+        fullFootnote = `${fullFootnote} ${next}`.slice(0, 360);
+      }
+    }
+
+    if (!isDistinctSpan(fullFootnote, existingQuotes)) continue;
+
+    let score = 0;
+    const markerMatched = Boolean(marker && primaryMarkers.has(marker));
+    const hasCaveat = CAVEAT_RE.test(fullFootnote);
+    if (markerMatched) score += 10;
+    if (isExplicitNote) score += 4;
+    if (hasCaveat) score += 6;
+    if (symMatch && primaryLooksTabular) score += 3;
+
+    const footTokens = extractMeaningfulTerms(fullFootnote, 20);
+    let shared = 0;
+    for (const tok of footTokens) {
+      if (primaryContentTokens.has(tok)) shared++;
+    }
+    score += Math.min(6, shared * 2);
+
+    // Require either an explicit marker link, OR a footnote/table-note carrying a real caveat/qualifier, OR strong term overlap
+    const qualifies = markerMatched || hasCaveat || (isExplicitNote && shared >= 1) || (Boolean(symMatch) && shared >= 2);
+    if (qualifies && (!bestFootnote || score > bestFootnote.score)) {
+      bestFootnote = { quote: fullFootnote.slice(0, 360), score };
+    }
+  }
+
+  if (bestFootnote && bestFootnote.score >= 6) {
+    supporting.push({
+      role: 'footnote',
+      label: 'Footnote',
+      quote: bestFootnote.quote,
+      terms: extractMeaningfulTerms(bestFootnote.quote, 16),
+    });
+    existingQuotes.push(bestFootnote.quote);
+  }
+
+  // 2. Same-page caveat / scope qualifier (e.g. table caption or prose exclusion sentence)
+  let bestCaveat: { quote: string; score: number } | null = null;
+  for (const unit of units) {
+    if (unit.length < 18 || unit.length > 480) continue;
+    if (!CAVEAT_RE.test(unit)) continue;
+    if (!isDistinctSpan(unit, existingQuotes)) continue;
+
+    const isCaption = /^(?:Table|Tab\.|Figure|Fig\.)\s+\d+/i.test(unit);
+    const unitTokens = extractMeaningfulTerms(unit, 20);
+    let shared = 0;
+    for (const tok of unitTokens) {
+      if (primaryContentTokens.has(tok)) shared++;
+    }
+    if (!isCaption && shared < 1) continue;
+
+    const score = 5 + (isCaption ? 3 : 0) + Math.min(6, shared * 2);
+    if (!bestCaveat || score > bestCaveat.score) {
+      bestCaveat = { quote: unit.slice(0, 380), score };
+    }
+  }
+
+  if (bestCaveat) {
+    supporting.push({
+      role: 'caveat',
+      label: 'Caveat',
+      quote: bestCaveat.quote,
+      terms: extractMeaningfulTerms(bestCaveat.quote, 16),
+    });
+    existingQuotes.push(bestCaveat.quote);
+  }
+
+  // 3. Secondary distinct query match (when query mentions two distinct facts on the same page)
+  if (supporting.length < 2 && queryTokens.length >= 3) {
+    const coveredByPrimary = new Set(primaryTerms);
+    for (const s of supporting) {
+      const low = normalizeText(s.quote);
+      for (const tok of queryTokens) if (low.includes(tok)) coveredByPrimary.add(tok);
+    }
+    const uncovered = queryTokens.filter(t => !coveredByPrimary.has(t));
+    if (uncovered.length >= 2) {
+      let bestSecondary: { quote: string; terms: string[]; score: number } | null = null;
+      for (const unit of units) {
+        if (unit.length < 16 || !isDistinctSpan(unit, existingQuotes)) continue;
+        const low = normalizeText(unit);
+        const hits: string[] = [];
+        let score = 0;
+        for (const tok of uncovered) {
+          if (low.includes(tok)) {
+            hits.push(tok);
+            score += weight(tok);
+          }
+        }
+        if (hits.length >= 2 && (!bestSecondary || score > bestSecondary.score)) {
+          bestSecondary = { quote: unit.slice(0, 380), terms: hits.slice(0, 14), score };
+        }
+      }
+      if (bestSecondary) {
+        supporting.push({
+          role: 'secondary',
+          label: 'Related passage',
+          quote: bestSecondary.quote,
+          terms: bestSecondary.terms.length ? bestSecondary.terms : extractMeaningfulTerms(bestSecondary.quote, 14),
+        });
+      }
+    }
+  }
+
+  return supporting.slice(0, 2);
+}
+
 export function locateEvidenceInPages(
   pages: PaperPage[],
   query: string,
   preferredPages: number[] = [],
-): Array<{ page: number; quote: string; terms: string[]; score: number }> {
+): Array<{ page: number; quote: string; terms: string[]; score: number; spans: LocatePassageSpan[] }> {
   const rawTokens = normalizeText(query)
     .split(/[^a-z0-9]+/)
     .filter(t => t.length >= 3 && !LOCATE_STOPWORDS.has(t));
@@ -288,24 +540,22 @@ export function locateEvidenceInPages(
     return (tok.length >= 6 ? 1.35 : 1.0) * (1 + idf);
   };
 
-  const candidates: Array<{ page: number; quote: string; terms: string[]; score: number }> = [];
+  const candidates: Array<{ page: number; quote: string; terms: string[]; score: number; spans: LocatePassageSpan[] }> = [];
 
   for (const pageObj of pages) {
     // Skip reference-heavy tail pages unless preferred
     const isRefPage = /\b(?:references|bibliography)\b/i.test(pageObj.text.slice(0, 140)) && pageObj.page > 4;
-    // Split page into clean sentence-ish units
-    const sentences = pageObj.text
-      .replace(/(\p{L})-\s*\n\s*(?=\p{L})/gu, '$1')
-      .replace(/\s+/g, ' ')
-      .split(/(?<=[.!?])\s+(?=[A-Z0-9(\[])/)
-      .map(s => s.trim())
-      .filter(s => s.length >= 25);
-
-    const units = sentences.length ? sentences : [pageObj.text.replace(/\s+/g, ' ').trim()];
+    const units = splitPageUnits(pageObj.text);
     let bestWindow: { quote: string; terms: string[]; score: number } | null = null;
 
     for (let i = 0; i < units.length; i++) {
-      const windowText = units.slice(i, Math.min(units.length, i + 2)).join(' ').slice(0, 560);
+      // Never glue an explicit footnote line onto a preceding prose/table unit in the primary window
+      const nextUnit = units[i + 1];
+      const nextIsFootnote = nextUnit && (
+        /^[*†‡§¶¹²³⁴⁵⁶⁷⁸⁹]/.test(nextUnit) ||
+        /^(?:Note|Notes|Footnote\s*\d*|Table\s+\d+\s+note)\s*[:.]/i.test(nextUnit)
+      );
+      const windowText = (nextUnit && !nextIsFootnote ? `${units[i]} ${nextUnit}` : units[i]).slice(0, 560);
       const normWindow = normalizeText(windowText);
       const matched: string[] = [];
       let score = 0;
@@ -324,11 +574,24 @@ export function locateEvidenceInPages(
     }
 
     if (bestWindow && bestWindow.score > 0) {
+      const supporting = findSupportingPageSpans({
+        pageText: pageObj.text,
+        units,
+        primaryQuote: bestWindow.quote,
+        primaryTerms: bestWindow.terms,
+        queryTokens: tokens,
+        weight,
+      });
+      const spans: LocatePassageSpan[] = [
+        { role: 'primary', label: 'Evidence', quote: bestWindow.quote, terms: bestWindow.terms },
+        ...supporting,
+      ];
       candidates.push({
         page: pageObj.page,
         quote: bestWindow.quote,
         terms: bestWindow.terms,
         score: Number(bestWindow.score.toFixed(2)),
+        spans,
       });
     }
   }
@@ -336,11 +599,14 @@ export function locateEvidenceInPages(
   candidates.sort((a, b) => b.score - a.score || a.page - b.page);
   if (!candidates.length && pages.length) {
     const first = pages[0];
+    const fallbackQuote = first.text.replace(/\s+/g, ' ').trim().slice(0, 360);
+    const fallbackTerms = tokens.slice(0, 10);
     return [{
       page: first.page,
-      quote: first.text.replace(/\s+/g, ' ').trim().slice(0, 360),
-      terms: tokens.slice(0, 10),
+      quote: fallbackQuote,
+      terms: fallbackTerms,
       score: 0,
+      spans: [{ role: 'primary', label: 'Evidence', quote: fallbackQuote, terms: fallbackTerms }],
     }];
   }
   return candidates.slice(0, 5);

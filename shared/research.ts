@@ -234,11 +234,23 @@ export const LocatePassageRequestSchema = z.object({
 }).strict();
 export type LocatePassageRequest = z.infer<typeof LocatePassageRequestSchema>;
 
+export const LocatePassageSpanRoleSchema = z.enum(['primary', 'footnote', 'caveat', 'secondary']);
+export type LocatePassageSpanRole = z.infer<typeof LocatePassageSpanRoleSchema>;
+
+export const LocatePassageSpanSchema = z.object({
+  role: LocatePassageSpanRoleSchema,
+  label: z.string().max(60).optional(),
+  quote: z.string().max(1200),
+  terms: z.array(z.string().max(80)).max(24),
+});
+export type LocatePassageSpan = z.infer<typeof LocatePassageSpanSchema>;
+
 export const LocatePassageMatchSchema = z.object({
   page: z.number().int().min(1),
   quote: z.string().max(1200),
   terms: z.array(z.string().max(80)).max(24),
   score: z.number(),
+  spans: z.array(LocatePassageSpanSchema).max(4).optional(),
 });
 export type LocatePassageMatch = z.infer<typeof LocatePassageMatchSchema>;
 
