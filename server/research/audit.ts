@@ -26,6 +26,7 @@ import {
 import { deepenPaperPdf, loadPaperPages, searchPages, type PaperPage } from './corpus.ts';
 import { LlmError, type LlmClient, type LlmMessage, type LlmToolDefinition } from './llm.ts';
 import { pythonSubprocessSemaphore } from './semaphore.ts';
+import { isInside } from '../paths.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -77,7 +78,7 @@ async function readSafeRepoSlice(repoDir: string, relPath: string, startLine = 1
   const clean = relPath.replace(/^\/+/, '').replace(/^repo\//, '');
   if (!clean || clean.includes('..')) return { ok: false, error: 'Invalid file path.' };
   const target = resolve(join(repoDir, clean));
-  if (!target.startsWith(`${repoDir}/`)) return { ok: false, error: 'Path outside repository.' };
+  if (!isInside(repoDir, target)) return { ok: false, error: 'Path outside repository.' };
   try {
     const raw = await readFile(target, 'utf8');
     const lines = raw.split('\n');

@@ -8,6 +8,7 @@ import type { Paper } from '../../shared/types.ts';
 import { downloadDocument, pdfUrl } from '../pdf-download.ts';
 import type { PaperPage } from './corpus.ts';
 import { pythonSubprocessSemaphore } from './semaphore.ts';
+import { isInside } from '../paths.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -522,7 +523,7 @@ async function fetchGitLabRepoSnapshot(input: {
       ranked.slice(i, i + 6).map(async ({ path }) => {
         if (path.includes('..') || path.startsWith('/')) return;
         const dest = resolve(join(repoDir, path));
-        if (!dest.startsWith(`${repoDir}/`)) return;
+        if (!isInside(repoDir, dest)) return;
         const rawUrl = `https://gitlab.com/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/-/raw/${encodeURIComponent(branch)}/${path.split('/').map(encodeURIComponent).join('/')}`;
         const r = await fetch(rawUrl, { signal: AbortSignal.any([deadline, AbortSignal.timeout(10_000)]) });
         if (!r.ok) return;
@@ -672,7 +673,7 @@ export async function fetchGitHubRepoSnapshot(input: {
       slice.map(async ({ blob }) => {
         if (blob.path.includes('..') || blob.path.startsWith('/')) return;
         const dest = resolve(join(repoDir, blob.path));
-        if (!dest.startsWith(`${repoDir}/`)) return;
+        if (!isInside(repoDir, dest)) return;
         const encodedPath = blob.path.split('/').map(encodeURIComponent).join('/');
         const rawUrl = `https://raw.githubusercontent.com/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/${encodeURIComponent(defaultBranch)}/${encodedPath}`;
         const fileRes = await fetch(rawUrl, {

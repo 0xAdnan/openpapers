@@ -33,6 +33,7 @@ import {
 import { GraphifyBridge, type GraphifyExplainResult } from './graphify-bridge.ts';
 import { ResearchAuthManager } from './auth.ts';
 import { createLlmClient, resolveLlmConfig, type LlmClient } from './llm.ts';
+import { isInside } from '../paths.ts';
 
 const TOPIC_ID_RE = /^[a-z0-9-]{4,80}$/;
 
@@ -193,7 +194,7 @@ export class ResearchService {
   private workspaceDir(topicId: string): string {
     if (!TOPIC_ID_RE.test(topicId)) throw new ApiError(400, 'Invalid topic ID');
     const dir = resolve(join(this.rootDir, topicId));
-    if (!dir.startsWith(`${this.rootDir}/`) && dir !== this.rootDir) {
+    if (!isInside(this.rootDir, dir) && dir !== this.rootDir) {
       throw new ApiError(400, 'Invalid topic ID');
     }
     return dir;
