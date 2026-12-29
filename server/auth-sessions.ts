@@ -7,6 +7,7 @@ import pg from 'pg';
 import { z } from 'zod';
 import { ResearchAnswerSchema } from '../shared/research.ts';
 import { ApiError } from './service.ts';
+import { isInside } from './paths.ts';
 
 export interface VerifiedUser {
   id: string;
@@ -390,7 +391,7 @@ export class ResearchSessionStore {
     const safe = userId.replace(/[^a-zA-Z0-9_-]/g, '');
     if (safe.length < 8) throw new ApiError(400, 'Invalid user identifier.');
     const target = resolve(join(this.fileDir, `${safe}.json`));
-    if (!target.startsWith(`${this.fileDir}/`)) throw new ApiError(400, 'Invalid user identifier.');
+    if (!isInside(this.fileDir, target)) throw new ApiError(400, 'Invalid user identifier.');
     return target;
   }
 
