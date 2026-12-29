@@ -506,6 +506,9 @@ test('mixed-source saved papers preserve selections and download source-aware ci
   const response = await request.get(`/api/paper/${EXAMPLES[0].id}`);
   expect(response.ok()).toBe(true);
   const { paper: openalex } = await response.json();
+  openalex.venue = 'Information Processing & Management';
+  openalex.title = '100% coverage of model_1';
+  openalex.authors = ['Research & Development', 'Jane Doe'];
   await page.addInitScript(papers => localStorage.setItem('open-papers-library', JSON.stringify(papers)), [openalex, ...S2_SAVED_PAPERS]);
   await page.goto('/library');
   await expect(page.locator('.library-row')).toHaveCount(3);
@@ -529,6 +532,9 @@ test('mixed-source saved papers preserve selections and download source-aware ci
   await expect(page.getByRole('link', { name: 'Build combined graph (2)' })).toHaveAttribute('href', `/graph/${S2_SAVED_PAPERS.map(paper => paper.id).join(',')}/graph`);
   const bib = await download(page, page.getByRole('button', { name: 'BibTeX', exact: true }), 'open-papers.bib', testInfo);
   expect(bib.match(/^@article\{/gm)).toHaveLength(3);
+  expect(bib).toContain('journal = {Information Processing \\& Management}');
+  expect(bib).toContain('title = {100\\% coverage of model\\_1}');
+  expect(bib).toContain('author = {Research \\& Development and Jane Doe}');
   expect(bib).toContain(`url = {https://openalex.org/${openalex.id}}`);
   for (const paper of S2_SAVED_PAPERS) {
     expect(bib).toContain(`@article{${paper.id.replace(':', '')},`);

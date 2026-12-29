@@ -441,8 +441,9 @@ function exportPapers(papers: Paper[], format: 'bib' | 'csv') {
     const cell = (value: string | number | null) => { let text = String(value ?? ''); if (/^[=+@\-\t\r]/.test(text)) text = `'${text}`; return `"${text.replaceAll('"', '""')}"`; };
     downloadFile([['Title', 'Authors', 'Year', 'Citations', 'DOI', 'Paper ID', 'Source'].map(cell).join(','), ...papers.map(p => [p.title, p.authors.join('; '), p.year, p.citations, p.doi, p.id, paperProvider(p.id) === 'semantic-scholar' ? s2Attribution : providerRecordUrl(p.id)].map(cell).join(','))].join('\r\n'), 'open-papers.csv', 'text/csv;charset=utf-8');
   } else {
-    const escape = (value: string) => value.replace(/[\\{}]/g, ' ').replace(/[\r\n]+/g, ' ');
-    downloadFile(papers.map(p => `@article{${p.id.replace(':', '')},\n  title = {${escape(p.title)}},\n  author = {${p.authors.map(escape).join(' and ')}},${p.year ? `\n  year = {${p.year}},` : ''}${p.venue ? `\n  journal = {${p.venue}},` : ''}${p.doi ? `\n  doi = {${escape(doiIdentifier(p.doi))}},` : ''}${paperProvider(p.id) === 'semantic-scholar' ? `\n  note = {${s2Attribution}},` : ''}\n  url = {${providerRecordUrl(p.id)}}\n}`).join('\n\n'), 'open-papers.bib', 'application/x-bibtex');
+    const clean = (value: string) => value.replace(/[\\{}]/g, ' ').replace(/[\r\n]+/g, ' ');
+    const escape = (value: string) => clean(value).replace(/[&%$#_]/g, '\\$&');
+    downloadFile(papers.map(p => `@article{${p.id.replace(':', '')},\n  title = {${escape(p.title)}},\n  author = {${p.authors.map(escape).join(' and ')}},${p.year ? `\n  year = {${p.year}},` : ''}${p.venue ? `\n  journal = {${escape(p.venue)}},` : ''}${p.doi ? `\n  doi = {${clean(doiIdentifier(p.doi))}},` : ''}${paperProvider(p.id) === 'semantic-scholar' ? `\n  note = {${s2Attribution}},` : ''}\n  url = {${providerRecordUrl(p.id)}}\n}`).join('\n\n'), 'open-papers.bib', 'application/x-bibtex');
   }
 }
 
